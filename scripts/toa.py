@@ -14,6 +14,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scripts.hygiene import scan_text
+from scripts.report import write_run_report
 from scripts.runtime import (
     apply_verdict,
     complete_worker,
@@ -114,15 +115,19 @@ def _compact_result(cmd: str, data: dict[str, Any]) -> dict[str, Any]:
             "admitted": data["admitted"],
         }
     if cmd == "plan":
-        return {
+        out = {
             "plan_id": data["plan_id"],
             "tasks": data["task_count"],
             "est_tok": data["estimated_worker_tokens"],
             "rem_exec": data["budget"]["remaining_execution_budget"],
         }
+        if data.get("cached_tasks"):
+            out["cached"] = data["cached_tasks"]
+            out["saved_tok"] = data["cache_tokens_saved"]
+        return out
     if cmd == "dispatch":
         if not data["dispatched"]:
-            out: dict[str, Any] = {"ok": False, "reason": data["reason"]}
+            out = {"ok": False, "reason": data["reason"]}
             if data.get("task_id"):
                 out["task"] = data["task_id"]
             return out
@@ -149,6 +154,8 @@ def _compact_result(cmd: str, data: dict[str, Any]) -> dict[str, Any]:
         return {
             "task": data["task_id"],
             "status": data["status"],
+            "tok": data["tokens_used"],
+            "tok_src": data["tokens_source"],
             "handoff": _compact_handoff(data["verifier_handoff"]),
         }
     if cmd == "submit-worker":
@@ -157,6 +164,8 @@ def _compact_result(cmd: str, data: dict[str, Any]) -> dict[str, Any]:
             "task": data["task_id"],
             "status": data["status"],
             "clean": scan["clean"],
+            "tok": data["tokens_used"],
+            "tok_src": data["tokens_source"],
             "handoff": _compact_handoff(data["verifier_handoff"]),
             "worker_tok": data["budget"]["spend_by_role"].get("worker", 0),
         }
@@ -170,6 +179,8 @@ def _compact_result(cmd: str, data: dict[str, Any]) -> dict[str, Any]:
             "status": data["task_status"],
             "all_verified": data["all_verified"],
         }
+        if data.get("tokens_source") == "estimated":
+            out["tok_est"] = data["tokens_used"]
         scan = data.get("secret_scan")
         if scan and not scan["clean"]:
             out["secret_clean"] = False
@@ -189,11 +200,20 @@ def _compact_result(cmd: str, data: dict[str, Any]) -> dict[str, Any]:
             out["dlq"] = data["dlq_entry"]["dlq_id"]
         return out
     if cmd == "finalize":
-        return {
+        out = {
             "status": data["status"],
             "artifacts": data["delivery"]["artifacts"],
             "spent": data["budget"]["total_spent"],
             "overhead_pct": round(data["budget"]["overhead_ratio"] * 100, 2),
+        }
+        if data.get("cache_tokens_saved"):
+            out["saved_tok"] = data["cache_tokens_saved"]
+        return out
+    if cmd == "report":
+        return {
+            "ok": True,
+            "report": data["report_path"],
+            "bytes": data["size_bytes"],
         }
     if cmd == "heartbeat":
         return {
@@ -243,6 +263,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--run-id", required=True)
     p_plan.add_argument("--file", required=True)
     p_plan.add_argument("--planner-tokens", type=int, default=0)
+    p_plan.add_argument("--no-subtask-cache", action="store_true")
     p_plan.add_argument("--expected-version", type=int, default=None)
 
     p_disp = sub.add_parser("dispatch", help="Pull next ready subtask (DBR gate)")
@@ -267,7 +288,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cw.add_argument("--run-id", required=True)
     p_cw.add_argument("--task-id", required=True)
     p_cw.add_argument("--artifact-uri", required=True)
-    p_cw.add_argument("--tokens", type=int, default=0)
+    p_cw.add_argument("--tokens", type=int, default=None, help="Exact tokens (auto-estimated if omitted)")
     p_cw.add_argument("--evidence-refs", nargs="*", default=None)
     p_cw.add_argument("--expected-version", type=int, default=None)
 
@@ -279,7 +300,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sw.add_argument("--task-id", required=True)
     p_sw.add_argument("--uri", required=True)
     p_sw.add_argument("--file", required=True)
-    p_sw.add_argument("--tokens", type=int, default=0)
+    p_sw.add_argument("--tokens", type=int, default=None, help="Exact tokens (auto-estimated if omitted)")
     p_sw.add_argument("--evidence-refs", nargs="*", default=None)
     p_sw.add_argument("--expected-version", type=int, default=None)
 
@@ -287,8 +308,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--run-id", required=True)
     p_ver.add_argument("--task-id", required=True)
     p_ver.add_argument("--file", required=True)
-    p_ver.add_argument("--tokens", type=int, default=0)
+    p_ver.add_argument("--tokens", type=int, default=None, help="Exact tokens (auto-estimated if omitted)")
     p_ver.add_argument("--no-strict-secrets", action="store_true")
+    p_ver.add_argument("--no-subtask-cache", action="store_true")
     p_ver.add_argument("--expected-version", type=int, default=None)
 
     p_fail = sub.add_parser("fail", help="Record structured error frame & triage")
@@ -303,6 +325,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--decider-tokens", type=int, default=0)
     p_fin.add_argument("--no-cache", action="store_true")
     p_fin.add_argument("--expected-version", type=int, default=None)
+
+    p_rep = sub.add_parser("report", help="Generate offline self-contained HTML run summary")
+    p_rep.add_argument("--run-id", required=True)
+    p_rep.add_argument("--out", default=None, help="Output HTML path (default: <run_dir>/report.html)")
 
     p_stat = sub.add_parser("status", help="Inspect run health, OR metrics, and ledger")
     p_stat.add_argument("--run-id", required=True)
@@ -378,6 +404,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.run_id,
                     _read_json_arg(args.file),
                     planner_tokens=args.planner_tokens,
+                    use_subtask_cache=not args.no_subtask_cache,
                     expected_version=args.expected_version,
                 )
             )
@@ -434,6 +461,7 @@ def main(argv: list[str] | None = None) -> int:
                     verdict_obj=_read_json_arg(args.file),
                     tokens=args.tokens,
                     strict_secrets=not args.no_strict_secrets,
+                    cache_subtasks=not args.no_subtask_cache,
                     expected_version=args.expected_version,
                 )
             )
@@ -456,6 +484,14 @@ def main(argv: list[str] | None = None) -> int:
                     decider_tokens=args.decider_tokens,
                     cache_result=not args.no_cache,
                     expected_version=args.expected_version,
+                )
+            )
+        elif cmd == "report":
+            emit(
+                write_run_report(
+                    state_root,
+                    args.run_id,
+                    Path(args.out) if args.out else None,
                 )
             )
         elif cmd == "status":

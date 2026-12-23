@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import uuid
 from pathlib import Path
@@ -26,8 +27,10 @@ from .schemas import assert_valid
 from .storage import (
     RunStore,
     Tier1Cache,
+    fingerprint_inputs,
     now_ms,
     read_jsonl,
+    sha256_bytes,
     utc_now_iso,
     validate_safe_id,
 )
@@ -45,11 +48,46 @@ def _new_correlation_id() -> str:
     return f"run_{uuid.uuid4().hex[:10]}"
 
 
-def _add_spend(state: dict[str, Any], role: str, tokens: int) -> None:
+def estimate_tokens_from_text(text: str) -> int:
+    """Estimate token count using chars/4 heuristic (clearly marked as estimated)."""
+    if not text:
+        return 0
+    return max(1, math.ceil(len(text) / 4))
+
+
+def _add_spend(
+    state: dict[str, Any],
+    role: str,
+    tokens: int,
+    *,
+    source: str = "exact",
+) -> None:
     if tokens < 0:
         raise ValueError("tokens must be non-negative")
     spend = state.setdefault("spend_by_role", {})
     spend[role] = int(spend.get(role, 0)) + int(tokens)
+    if tokens > 0:
+        sources = state.setdefault("spend_sources", {"exact": 0, "estimated": 0})
+        sources[source] = int(sources.get(source, 0)) + int(tokens)
+
+
+def _topo_order(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return acyclic tasks ordered so every dependency precedes its dependents."""
+    by_id = {t["task_id"]: t for t in tasks}
+    order: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def visit(tid: str) -> None:
+        if tid in seen:
+            return
+        for dep in by_id[tid].get("depends_on", []):
+            visit(dep)
+        seen.add(tid)
+        order.append(by_id[tid])
+
+    for task in tasks:
+        visit(task["task_id"])
+    return order
 
 
 def _task_lane(task: dict[str, Any]) -> str:
@@ -249,11 +287,13 @@ def route_run(
     expected = state["version"]
     policy = state["policy"]
 
-    # Tier 1: exact canonical SHA-256 cache check (0 LLM calls on hit)
+    # Tier 1: exact canonical SHA-256 cache check with file-change validation
+    current_fps = fingerprint_inputs(state.get("input_refs", []), artifact_store=store.artifacts)
     cached = store.cache.get(
         state["goal"],
         state["constraints"],
         state["input_refs"],
+        input_fingerprints=current_fps,
         current_time_ms=current_time_ms,
     )
     if cached is not None:
@@ -369,9 +409,10 @@ def register_plan(
     plan: dict[str, Any],
     *,
     planner_tokens: int = 0,
+    use_subtask_cache: bool = True,
     expected_version: int | None = None,
 ) -> dict[str, Any]:
-    """Validate and register a Planner DAG (or 1-task Tier 2 plan)."""
+    """Validate and register a Planner DAG (or lean Tier 2 plan), reusing cached subtasks."""
     assert_valid("plan", plan)
 
     seen_ids: set[str] = set()
@@ -408,16 +449,33 @@ def register_plan(
     state["plan_id"] = plan["plan_id"]
     state["status"] = "planned"
     tasks_map: dict[str, dict[str, Any]] = {}
-    for spec in plan["tasks"]:
+    verified_buffer = state.setdefault("verified_buffer", {})
+    cached_tasks: list[str] = []
+    tokens_saved_total = int(state.get("cache_tokens_saved", 0))
+    verified_hashes: dict[str, str] = {}
+
+    for spec in _topo_order(plan["tasks"]):
         tid = spec["task_id"]
-        tasks_map[tid] = {
+        in_refs = list(spec.get("input_refs", []))
+        ev_refs = list(spec.get("evidence_refs", []))
+        in_fps = fingerprint_inputs(in_refs, artifact_store=store.artifacts)
+        dep_hashes = {
+            dep: verified_hashes[dep]
+            for dep in spec["depends_on"]
+            if dep in verified_hashes
+        }
+        all_deps_cached = all(dep in verified_hashes for dep in spec["depends_on"])
+
+        t_entry: dict[str, Any] = {
             "task_id": tid,
             "description": spec["description"],
             "depends_on": list(spec["depends_on"]),
             "constraints": list(spec["constraints"]),
             "allowed_tools": list(spec["allowed_tools"]),
-            "input_refs": list(spec.get("input_refs", [])),
-            "evidence_refs": list(spec.get("evidence_refs", [])),
+            "input_refs": in_refs,
+            "evidence_refs": ev_refs,
+            "input_fingerprints": in_fps,
+            "dep_hashes": dep_hashes,
             "estimated_tokens": int(spec["estimated_tokens"]),
             "priority": spec.get("priority", "normal"),
             "worker_role": spec.get("worker_role", f"worker_{tid}"),
@@ -431,8 +489,57 @@ def register_plan(
             "patch_directives": [],
             "last_verdict": None,
             "last_message_id": None,
+            "cached_hit": False,
+            "tokens_saved": 0,
+            "secret_clean": None,
         }
+
+        if use_subtask_cache and all_deps_cached:
+            hit = store.subtask_cache.get(
+                spec["description"],
+                constraints=spec["constraints"],
+                input_refs=in_refs,
+                evidence_refs=ev_refs,
+                input_fingerprints=in_fps,
+                dep_hashes=dep_hashes,
+            )
+            if hit is not None:
+                meta, blob_bytes = hit
+                suffix = meta.get("artifact_suffix") or ".out"
+                cached_uri = f"blob://outputs/{tid}_cached{suffix}"
+                store.artifacts.put_bytes(cached_uri, blob_bytes)
+                saved = int(meta.get("estimated_tokens_saved") or spec["estimated_tokens"])
+                t_entry["status"] = "verified"
+                t_entry["artifact_uri"] = cached_uri
+                t_entry["cached_hit"] = True
+                t_entry["tokens_saved"] = saved
+                t_entry["secret_clean"] = True
+                t_entry["last_verdict"] = {
+                    "verdict": "PASS",
+                    "score": float(meta.get("score", 1.0)),
+                    "failed_checks": [],
+                    "patch_directives": [],
+                }
+                verified_buffer[tid] = {
+                    "task_id": tid,
+                    "artifact_uri": cached_uri,
+                    "artifact_sha256": meta["sha256"],
+                    "evidence_refs": ev_refs,
+                    "score": float(meta.get("score", 1.0)),
+                    "cached_hit": True,
+                    "tokens_saved": saved,
+                    "verified_at": utc_now_iso(),
+                }
+                verified_hashes[tid] = meta["sha256"]
+                cached_tasks.append(tid)
+                tokens_saved_total += saved
+
+        tasks_map[tid] = t_entry
+
     state["tasks"] = tasks_map
+    state["cache_tokens_saved"] = tokens_saved_total
+    if tasks_map and all(t["status"] == "verified" for t in tasks_map.values()):
+        state["status"] = "ready_to_finalize"
 
     msg = store.append_message(
         sender="planner",
@@ -441,6 +548,7 @@ def register_plan(
         payload={
             "plan_id": plan["plan_id"],
             "task_count": len(tasks_map),
+            "cached_tasks": cached_tasks,
             "estimated_worker_tokens": estimated_total,
         },
         idempotency_key=f"{correlation_id}_plan_{plan['plan_id']}",
@@ -460,15 +568,30 @@ def register_plan(
                 "estimated_tokens": tstate["estimated_tokens"],
                 "lane": tstate["lane"],
                 "shared_resources": tstate["shared_resources"],
+                "cached_hit": tstate["cached_hit"],
             },
             task_id=tid,
             causation_id=msg["message_id"],
         )
+        if tstate["cached_hit"]:
+            store.append_event(
+                "task.completed",
+                "subtask_cache",
+                {
+                    "artifact_uri": tstate["artifact_uri"],
+                    "cache_hit": True,
+                    "tokens_saved": tstate["tokens_saved"],
+                },
+                task_id=tid,
+                causation_id=msg["message_id"],
+            )
 
     return {
         "correlation_id": correlation_id,
         "plan_id": plan["plan_id"],
         "task_count": len(tasks_map),
+        "cached_tasks": cached_tasks,
+        "cache_tokens_saved": tokens_saved_total,
         "estimated_worker_tokens": estimated_total,
         "budget": budget,
         "message_id": msg["message_id"],
@@ -685,7 +808,7 @@ def complete_worker(
     *,
     task_id: str,
     artifact_uri: str,
-    tokens: int = 0,
+    tokens: int | None = None,
     evidence_refs: list[str] | None = None,
     expected_version: int | None = None,
 ) -> dict[str, Any]:
@@ -704,9 +827,18 @@ def complete_worker(
         )
 
     # Confirm artifact exists and passes integrity check
-    store.artifacts.get_bytes(artifact_uri, verify_integrity=True)
+    raw_bytes = store.artifacts.get_bytes(artifact_uri, verify_integrity=True)
+    if tokens is None:
+        brief_text = task["description"] + " " + " ".join(task.get("constraints", []))
+        out_text = raw_bytes.decode("utf-8", errors="replace")
+        actual_tokens = estimate_tokens_from_text(brief_text + out_text)
+        tokens_source = "estimated"
+    else:
+        actual_tokens = int(tokens)
+        tokens_source = "exact"
 
-    _add_spend(state, "worker", tokens)
+    _add_spend(state, "worker", actual_tokens, source=tokens_source)
+    task["worker_tokens"] = int(task.get("worker_tokens", 0)) + actual_tokens
     if evidence_refs is not None:
         task["evidence_refs"] = list(dict.fromkeys(task["evidence_refs"] + evidence_refs))
     task["artifact_uri"] = artifact_uri
@@ -737,7 +869,7 @@ def complete_worker(
     store.append_event(
         "task.progress",
         agent_id,
-        {"artifact_uri": artifact_uri, "tokens": tokens},
+        {"artifact_uri": artifact_uri, "tokens": actual_tokens, "tokens_source": tokens_source},
         task_id=task_id,
         causation_id=msg["message_id"],
     )
@@ -753,6 +885,8 @@ def complete_worker(
         "correlation_id": correlation_id,
         "task_id": task_id,
         "status": task["status"],
+        "tokens_used": actual_tokens,
+        "tokens_source": tokens_source,
         "message_id": msg["message_id"],
         "verifier_handoff": verifier_handoff,
         "budget": compute_budget_summary(state["total_budget"], state["spend_by_role"], policy),
@@ -766,7 +900,7 @@ def submit_worker(
     task_id: str,
     artifact_uri: str,
     file_path: Path,
-    tokens: int = 0,
+    tokens: int | None = None,
     evidence_refs: list[str] | None = None,
     expected_version: int | None = None,
 ) -> dict[str, Any]:
@@ -786,9 +920,19 @@ def submit_worker(
     text = raw_bytes.decode("utf-8", errors="replace")
     secret_report = scan_text(text)
 
+    if tokens is None:
+        brief_text = task["description"] + " " + " ".join(task.get("constraints", []))
+        actual_tokens = estimate_tokens_from_text(brief_text + text)
+        tokens_source = "estimated"
+    else:
+        actual_tokens = int(tokens)
+        tokens_source = "exact"
+
     ver = expected_version if expected_version is not None else state["version"]
     policy = state["policy"]
-    _add_spend(state, "worker", tokens)
+    _add_spend(state, "worker", actual_tokens, source=tokens_source)
+    task["worker_tokens"] = int(task.get("worker_tokens", 0)) + actual_tokens
+    task["secret_clean"] = secret_report["clean"]
     if evidence_refs is not None:
         task["evidence_refs"] = list(dict.fromkeys(task["evidence_refs"] + evidence_refs))
     task["artifact_uri"] = artifact_uri
@@ -819,7 +963,12 @@ def submit_worker(
     store.append_event(
         "task.progress",
         agent_id,
-        {"artifact_uri": artifact_uri, "tokens": tokens, "secret_clean": secret_report["clean"]},
+        {
+            "artifact_uri": artifact_uri,
+            "tokens": actual_tokens,
+            "tokens_source": tokens_source,
+            "secret_clean": secret_report["clean"],
+        },
         task_id=task_id,
         causation_id=msg["message_id"],
     )
@@ -835,6 +984,8 @@ def submit_worker(
         "correlation_id": correlation_id,
         "task_id": task_id,
         "status": task["status"],
+        "tokens_used": actual_tokens,
+        "tokens_source": tokens_source,
         "message_id": msg["message_id"],
         "artifact": artifact_meta,
         "verifier_handoff": verifier_handoff,
@@ -849,8 +1000,9 @@ def apply_verdict(
     *,
     task_id: str,
     verdict_obj: dict[str, Any],
-    tokens: int = 0,
+    tokens: int | None = None,
     strict_secrets: bool = True,
+    cache_subtasks: bool = True,
     expected_version: int | None = None,
 ) -> dict[str, Any]:
     """Validate and apply a Verifier four-gate verdict (PASS/REVISE/ESCALATE)."""
@@ -870,9 +1022,12 @@ def apply_verdict(
 
     effective_verdict = dict(verdict_obj)
     secret_report = None
+    artifact_bytes: bytes | None = None
     if task.get("artifact_uri"):
-        text = store.artifacts.get_text(task["artifact_uri"], verify_integrity=True)
+        artifact_bytes = store.artifacts.get_bytes(task["artifact_uri"], verify_integrity=True)
+        text = artifact_bytes.decode("utf-8", errors="replace")
         secret_report = scan_text(text)
+        task["secret_clean"] = secret_report["clean"]
         if strict_secrets and not secret_report["clean"] and effective_verdict["verdict"] == "PASS":
             effective_verdict["verdict"] = "REVISE"
             effective_verdict["failed_checks"] = list(
@@ -887,22 +1042,68 @@ def apply_verdict(
                 effective_verdict["gates"] = dict(effective_verdict["gates"])
                 effective_verdict["gates"]["quality_safety"] = False
 
-    _add_spend(state, "verifier", tokens)
+    if tokens is None:
+        raw_for_est = json.dumps(effective_verdict, separators=(",", ":"))
+        if artifact_bytes:
+            raw_for_est += artifact_bytes.decode("utf-8", errors="replace")
+        actual_tokens = estimate_tokens_from_text(raw_for_est)
+        tokens_source = "estimated"
+    else:
+        actual_tokens = int(tokens)
+        tokens_source = "exact"
+
+    _add_spend(state, "verifier", actual_tokens, source=tokens_source)
     task["last_verdict"] = effective_verdict
     decision = effective_verdict["verdict"]
     max_revisions = int(policy.get("max_revisions", 2))
     dlq_entry = None
+    subtask_cache_key = None
 
     if decision == "PASS":
         task["status"] = "verified"
         task["patch_directives"] = []
+        artifact_sha = sha256_bytes(artifact_bytes) if artifact_bytes is not None else None
         state.setdefault("verified_buffer", {})[task_id] = {
             "task_id": task_id,
             "artifact_uri": task["artifact_uri"],
+            "artifact_sha256": artifact_sha,
             "evidence_refs": task["evidence_refs"],
             "score": effective_verdict["score"],
+            "cached_hit": False,
+            "tokens_saved": 0,
             "verified_at": utc_now_iso(),
         }
+        if (
+            cache_subtasks
+            and artifact_bytes is not None
+            and (secret_report is None or secret_report["clean"])
+        ):
+            dep_hashes = {
+                dep: state["verified_buffer"][dep]["artifact_sha256"]
+                for dep in task.get("depends_on", [])
+                if dep in state["verified_buffer"]
+                and state["verified_buffer"][dep].get("artifact_sha256")
+            }
+            suffix = Path(task["artifact_uri"].split("blob://", 1)[-1]).suffix or ".out"
+            saved_est = int(task.get("worker_tokens", 0)) + actual_tokens
+            if saved_est <= 0:
+                saved_est = int(task.get("estimated_tokens", 0))
+            meta = store.subtask_cache.put(
+                task["description"],
+                artifact_bytes,
+                constraints=task["constraints"],
+                input_refs=task.get("input_refs", []),
+                evidence_refs=task.get("evidence_refs", []),
+                input_fingerprints=task.get("input_fingerprints", {}),
+                dep_hashes=dep_hashes,
+                score=effective_verdict["score"],
+                estimated_tokens_saved=saved_est,
+                artifact_suffix=suffix,
+                ttl_ms=int(policy.get("cache_ttl_ms", 86400000)),
+                source_run_id=correlation_id,
+                source_task_id=task_id,
+            )
+            subtask_cache_key = meta["subtask_key"]
         all_verified = all(t["status"] == "verified" for t in state["tasks"].values())
         if all_verified:
             state["status"] = "ready_to_finalize"
@@ -969,6 +1170,9 @@ def apply_verdict(
         "task_id": task_id,
         "verdict": decision,
         "task_status": task["status"],
+        "tokens_used": actual_tokens,
+        "tokens_source": tokens_source,
+        "subtask_cache_key": subtask_cache_key,
         "revisions": task["revisions"],
         "max_revisions": max_revisions,
         "secret_scan": secret_report,
@@ -1101,11 +1305,13 @@ def finalize_run(
 
     cache_entry = None
     if cache_result:
+        in_fps = fingerprint_inputs(state.get("input_refs", []), artifact_store=store.artifacts)
         cache_entry = store.cache.put(
             state["goal"],
             delivery,
             constraints=state["constraints"],
             input_refs=state["input_refs"],
+            input_fingerprints=in_fps,
             ttl_ms=int(policy.get("cache_ttl_ms", 86400000)),
             source_run_id=correlation_id,
             current_time_ms=current_time_ms,
@@ -1129,6 +1335,7 @@ def finalize_run(
         "status": "completed",
         "delivery": delivery,
         "cache_key": cache_entry["cache_key"] if cache_entry else None,
+        "cache_tokens_saved": int(state.get("cache_tokens_saved", 0)),
         "budget": compute_budget_summary(state["total_budget"], state["spend_by_role"], policy),
         "message_id": msg["message_id"],
     }
@@ -1147,9 +1354,12 @@ def get_status(
     state = store.load_state()
     policy = state["policy"]
     counts: dict[str, int] = {}
-    for task in state.get("tasks", {}).values():
+    cached_tasks: list[str] = []
+    for tid, task in state.get("tasks", {}).items():
         s = task["status"]
         counts[s] = counts.get(s, 0) + 1
+        if task.get("cached_hit"):
+            cached_tasks.append(tid)
 
     ind_wip, sh_wip, awaiting_qa = _lane_wip_counts(state)
     lanes = compute_two_lane_metrics(
@@ -1179,6 +1389,9 @@ def get_status(
         "tier": state["tier"],
         "plan_id": state["plan_id"],
         "task_counts": counts,
+        "cached_tasks": cached_tasks,
+        "cache_tokens_saved": int(state.get("cache_tokens_saved", 0)),
+        "spend_sources": state.get("spend_sources", {"exact": 0, "estimated": 0}),
         "verified_buffer": state["verified_buffer"],
         "queue": queue,
         "lanes": lanes,

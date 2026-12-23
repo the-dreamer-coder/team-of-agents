@@ -26,6 +26,7 @@ from scripts.or_engine import (
     littles_law_wip,
     utilization_factor,
 )
+from scripts.report import write_run_report
 from scripts.runtime import (
     apply_verdict,
     complete_worker,
@@ -995,6 +996,288 @@ class TestTwoLaneAdaptiveWIP(unittest.TestCase):
                 0.70,
                 f"Expected >=70% compact CLI savings, got {reduction:.1%} ({compact_chars} vs {verbose_chars})",
             )
+
+
+class TestQuickWinsAndTemplates(unittest.TestCase):
+    def test_tier1_cache_invalidates_when_referenced_file_changes_or_disappears(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "metrics.txt"
+            src.write_text("Revenue Q4: 100M\n", encoding="utf-8")
+
+            cache = Tier1Cache(root)
+            cache.put(
+                "Summarize Q4",
+                {"summary": "100M"},
+                constraints=["cite"],
+                input_refs=[str(src)],
+                ttl_ms=60_000,
+                source_run_id="r1",
+            )
+            # Hit when unchanged
+            hit = cache.get("Summarize Q4", ["cite"], [str(src)])
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit["result"]["summary"], "100M")
+
+            # Modify file -> automatic invalidation (miss)
+            src.write_text("Revenue Q4: 120M\n", encoding="utf-8")
+            self.assertIsNone(cache.get("Summarize Q4", ["cite"], [str(src)]))
+
+            # Re-store then delete file -> automatic invalidation (miss)
+            cache.put(
+                "Summarize Q4",
+                {"summary": "120M"},
+                constraints=["cite"],
+                input_refs=[str(src)],
+                ttl_ms=60_000,
+                source_run_id="r2",
+            )
+            self.assertIsNotNone(cache.get("Summarize Q4", ["cite"], [str(src)]))
+            src.unlink()
+            self.assertIsNone(cache.get("Summarize Q4", ["cite"], [str(src)]))
+
+    def test_auto_token_counting_tracks_exact_vs_estimated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / ".toa"
+            init_run(state_dir, goal="auto tokens", budget=10000, correlation_id="run_tok")
+            route_run(state_dir, "run_tok", complexity="simple")
+            register_plan(
+                state_dir,
+                "run_tok",
+                {
+                    "plan_id": "p_tok",
+                    "goal": "auto tokens",
+                    "token_budget": 8000,
+                    "deadline_ms": 60000,
+                    "tasks": [
+                        {
+                            "task_id": "t_est",
+                            "description": "estimated task",
+                            "depends_on": [],
+                            "constraints": [],
+                            "allowed_tools": [],
+                            "estimated_tokens": 500,
+                        },
+                        {
+                            "task_id": "t_exact",
+                            "description": "exact task",
+                            "depends_on": [],
+                            "constraints": [],
+                            "allowed_tools": [],
+                            "estimated_tokens": 500,
+                        },
+                    ],
+                },
+            )
+            dispatch_next(state_dir, "run_tok", task_id="t_est")
+            f1 = root / "out1.txt"
+            f1.write_text("A" * 400, encoding="utf-8")  # brief ("estimated task ") + 400 chars = 415 -> ceil(415/4) = 104
+            sub_est = submit_worker(
+                state_dir,
+                "run_tok",
+                task_id="t_est",
+                artifact_uri="blob://outputs/t_est.txt",
+                file_path=f1,
+                tokens=None,
+            )
+            self.assertEqual(sub_est["tokens_source"], "estimated")
+            self.assertEqual(sub_est["tokens_used"], 104)
+
+            ver_est = apply_verdict(
+                state_dir,
+                "run_tok",
+                task_id="t_est",
+                verdict_obj={"verdict": "PASS", "score": 0.95, "failed_checks": [], "patch_directives": []},
+                tokens=None,
+            )
+            self.assertEqual(ver_est["tokens_source"], "estimated")
+            self.assertGreater(ver_est["tokens_used"], 0)
+
+            dispatch_next(state_dir, "run_tok", task_id="t_exact")
+            f2 = root / "out2.txt"
+            f2.write_text("Exact output.", encoding="utf-8")
+            sub_ex = submit_worker(
+                state_dir,
+                "run_tok",
+                task_id="t_exact",
+                artifact_uri="blob://outputs/t_exact.txt",
+                file_path=f2,
+                tokens=123,
+            )
+            self.assertEqual(sub_ex["tokens_source"], "exact")
+            self.assertEqual(sub_ex["tokens_used"], 123)
+
+            status = get_status(state_dir, "run_tok")
+            self.assertEqual(status["spend_sources"]["exact"], 123)
+            self.assertEqual(status["spend_sources"]["estimated"], 104 + ver_est["tokens_used"])
+
+    def test_partial_subtask_cache_reuse_and_upstream_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / ".toa"
+            src = root / "source.txt"
+            src.write_text("Q4 facts v1\n", encoding="utf-8")
+
+            def make_plan(t2_desc: str) -> dict:
+                return {
+                    "plan_id": "p_sub",
+                    "goal": "partial cache",
+                    "token_budget": 12000,
+                    "deadline_ms": 60000,
+                    "tasks": [
+                        {
+                            "task_id": "t1",
+                            "description": "Extract facts",
+                            "depends_on": [],
+                            "constraints": ["factual"],
+                            "allowed_tools": [],
+                            "input_refs": [str(src)],
+                            "estimated_tokens": 600,
+                        },
+                        {
+                            "task_id": "t2",
+                            "description": t2_desc,
+                            "depends_on": ["t1"],
+                            "constraints": ["concise"],
+                            "allowed_tools": [],
+                            "estimated_tokens": 500,
+                        },
+                    ],
+                }
+
+            # Run 1: execute both t1 and t2 -> both cached
+            init_run(state_dir, goal="partial cache", budget=15000, correlation_id="r_sub_1")
+            route_run(state_dir, "r_sub_1", complexity="simple")
+            register_plan(state_dir, "r_sub_1", make_plan("Write short brief"))
+            dispatch_next(state_dir, "r_sub_1", task_id="t1")
+            out1 = root / "t1.md"
+            out1.write_text("Extracted fact: 42\n", encoding="utf-8")
+            submit_worker(state_dir, "r_sub_1", task_id="t1", artifact_uri="blob://outputs/t1.md", file_path=out1, tokens=350)
+            v1 = apply_verdict(
+                state_dir,
+                "r_sub_1",
+                task_id="t1",
+                verdict_obj={"verdict": "PASS", "score": 1.0, "failed_checks": [], "patch_directives": []},
+                tokens=80,
+            )
+            self.assertIsNotNone(v1["subtask_cache_key"])
+
+            dispatch_next(state_dir, "r_sub_1", task_id="t2")
+            out2 = root / "t2.md"
+            out2.write_text("Short brief: 42.\n", encoding="utf-8")
+            submit_worker(state_dir, "r_sub_1", task_id="t2", artifact_uri="blob://outputs/t2.md", file_path=out2, tokens=250)
+            apply_verdict(
+                state_dir,
+                "r_sub_1",
+                task_id="t2",
+                verdict_obj={"verdict": "PASS", "score": 1.0, "failed_checks": [], "patch_directives": []},
+                tokens=60,
+            )
+            finalize_run(state_dir, "r_sub_1")
+
+            # Run 2: t1 unchanged, t2 changed -> t1 reused immediately, only t2 dispatched!
+            init_run(state_dir, goal="partial cache v2", budget=15000, correlation_id="r_sub_2")
+            route_run(state_dir, "r_sub_2", complexity="simple")
+            reg2 = register_plan(state_dir, "r_sub_2", make_plan("Write executive memo"))
+            self.assertEqual(reg2["cached_tasks"], ["t1"])
+            self.assertGreater(reg2["cache_tokens_saved"], 0)
+            d_next = dispatch_next(state_dir, "r_sub_2")
+            self.assertTrue(d_next["dispatched"])
+            self.assertEqual(d_next["task_id"], "t2")
+
+            # Run 3: modify source.txt -> BOTH t1 and downstream t2 invalidate!
+            src.write_text("Q4 facts v2 (updated)\n", encoding="utf-8")
+            init_run(state_dir, goal="partial cache v3", budget=15000, correlation_id="r_sub_3")
+            route_run(state_dir, "r_sub_3", complexity="simple")
+            reg3 = register_plan(state_dir, "r_sub_3", make_plan("Write short brief"))
+            self.assertEqual(reg3["cached_tasks"], [])
+            self.assertEqual(reg3["cache_tokens_saved"], 0)
+            d3 = dispatch_next(state_dir, "r_sub_3")
+            self.assertTrue(d3["dispatched"])
+            self.assertEqual(d3["task_id"], "t1")
+
+    def test_html_report_generation_and_xss_escaping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / ".toa"
+            evil_goal = "Check <script>alert('xss')</script> safety"
+            init_run(state_dir, goal=evil_goal, budget=10000, correlation_id="run_rep")
+            route_run(state_dir, "run_rep", complexity="simple")
+            register_plan(
+                state_dir,
+                "run_rep",
+                {
+                    "plan_id": "p_rep",
+                    "goal": evil_goal,
+                    "token_budget": 8000,
+                    "deadline_ms": 60000,
+                    "tasks": [
+                        {
+                            "task_id": "t1",
+                            "description": "Scan <b>markup</b> & report",
+                            "depends_on": [],
+                            "constraints": ["safe"],
+                            "allowed_tools": [],
+                            "estimated_tokens": 400,
+                        }
+                    ],
+                },
+            )
+            dispatch_next(state_dir, "run_rep")
+            f = root / "out.md"
+            f.write_text("All clear.\n", encoding="utf-8")
+            submit_worker(state_dir, "run_rep", task_id="t1", artifact_uri="blob://outputs/t1.md", file_path=f)
+            apply_verdict(
+                state_dir,
+                "run_rep",
+                task_id="t1",
+                verdict_obj={"verdict": "PASS", "score": 0.99, "failed_checks": [], "patch_directives": []},
+            )
+            finalize_run(state_dir, "run_rep")
+
+            out_html = root / "summary.html"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "toa.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "report",
+                    "--run-id",
+                    "run_rep",
+                    "--out",
+                    str(out_html),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertTrue(payload["ok"])
+            self.assertTrue(out_html.exists())
+            html_text = out_html.read_text(encoding="utf-8")
+            self.assertIn("Tasks Verified", html_text)
+            self.assertIn("t1", html_text)
+            self.assertNotIn("<script>alert('xss')</script>", html_text)
+            self.assertIn("&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;", html_text)
+            self.assertIn("&lt;b&gt;markup&lt;/b&gt;", html_text)
+
+            # Default output path works via Python API too
+            res = write_run_report(state_dir, "run_rep")
+            self.assertTrue(Path(res["report_path"]).exists())
+
+    def test_starter_templates_validate_against_schemas(self) -> None:
+        examples_dir = REPO_ROOT / "examples"
+        template_names = ("research-and-cite", "safe-code-change", "document-review")
+        for name in template_names:
+            tdir = examples_dir / name
+            self.assertTrue(tdir.is_dir(), f"Missing template dir: {tdir}")
+            plan = json.loads((tdir / "plan.json").read_text(encoding="utf-8"))
+            verdict = json.loads((tdir / "sample_verdict.json").read_text(encoding="utf-8"))
+            self.assertEqual(validate_instance("plan", plan), [], f"Invalid plan in {name}")
+            self.assertEqual(validate_instance("verifier", verdict), [], f"Invalid sample_verdict in {name}")
 
 
 if __name__ == "__main__":

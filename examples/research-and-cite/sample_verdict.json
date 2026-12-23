@@ -1,0 +1,12 @@
+{
+  "verdict": "PASS",
+  "score": 0.96,
+  "failed_checks": [],
+  "patch_directives": [],
+  "gates": {
+    "requirement_coverage": true,
+    "grounding_evidence": true,
+    "quality_safety": true,
+    "token_efficiency": true
+  }
+}

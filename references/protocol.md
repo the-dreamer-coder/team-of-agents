@@ -45,14 +45,22 @@ Default thresholds live in [`defaults.json`](./defaults.json) and can be overrid
 - A safety reserve (`qa_reserve = ceil(total_budget * qa_reserve_ratio)`, default `15%`) is locked exclusively for **Verifier** and **Decider** so execution roles can never starve terminal QA and final sign-off.
 - Hard cap: no dispatch is admitted if remaining usable budget is below the estimated cost.
 
-## 3. Tier 1 Cache Matching
+## 3. Caching (Tier 1 & Partial Subtask Reuse)
 
+### 3.1 Tier 1 Exact Cache (with File-Change Fingerprinting)
 - Cache keys are computed from **exact canonical JSON** (`sort_keys=True`, compact separators) of normalized `{ goal, constraints, input_refs }`:
   - `goal`: trimmed, internal whitespace collapsed, case-folded.
   - `constraints`: trimmed, deduplicated, sorted.
   - `input_refs`: trimmed, deduplicated, sorted.
 - Key = SHA-256 hex digest of the canonical JSON string.
-- Optional TTL expiry (`cache_ttl_ms`, default 24 hours). An unexpired hit returns the cached output with **0 LLM calls**.
+- Referenced local files (and `blob://` artifacts) are hashed into `input_fingerprints`; if any underlying file is modified or removed, the cache entry automatically invalidates and misses. Symbolic references remain unchanged.
+- Optional TTL expiry (`cache_ttl_ms`, default 24 hours). An unexpired, fingerprint-matching hit returns the cached output with **0 LLM calls**.
+
+### 3.2 Partial Subtask Cache (`SubtaskCache`)
+- Clean (`PASS`, secret-scan clean) subtask outputs are stored individually under `<state_root>/subtask_cache/`.
+- During `plan`, tasks are evaluated in topological order using canonical SHA-256 keys of `{ description, constraints, input_refs, evidence_refs, input_fingerprints, dep_hashes }`.
+- Unchanged subtasks with verified upstream hashes are copied directly into the new run's verified buffer (`0` worker dispatches, `0` verifier calls, `0` tokens) and tallied under `cached_tasks` and `cache_tokens_saved`.
+- Modifying an upstream task or referenced file changes its hash, automatically invalidating only the affected subtask and its downstream dependents. Pass `--no-subtask-cache` to bypass on `plan` or `verify`.
 
 ## 4. Canonical Message Envelope (`1.0`)
 

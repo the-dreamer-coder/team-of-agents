@@ -1,0 +1,14 @@
+{
+  "verdict": "REVISE",
+  "score": 0.65,
+  "failed_checks": ["quality_safety:secret_detected"],
+  "patch_directives": [
+    "Remove the synthetic staging api_key from line 4 before publishing."
+  ],
+  "gates": {
+    "requirement_coverage": true,
+    "grounding_evidence": true,
+    "quality_safety": false,
+    "token_efficiency": true
+  }
+}

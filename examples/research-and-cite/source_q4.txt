@@ -1,0 +1,5 @@
+Q4 Summary Notes (Synthetic Demo Data)
+- Active teams using automated QA rose from 140 in Q3 to 196 in Q4 (+40%).
+- Repeat-request cache hits reduced redundant runs by 38%.
+- Average review turnaround dropped from 42 minutes to 19 minutes.
+- Next milestone: publish public starter templates in January 2027.

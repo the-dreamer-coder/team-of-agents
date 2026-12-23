@@ -1,0 +1,42 @@
+{
+  "plan_id": "tpl_safe_code_change_v1",
+  "goal": "Implement independent helper modules in parallel, then integrate safely into registry.py under lock-until-PASS",
+  "token_budget": 16000,
+  "deadline_ms": 240000,
+  "tasks": [
+    {
+      "task_id": "t1_pricing",
+      "description": "Implement mod_pricing.py calculate_order_total with discount-before-tax validation.",
+      "depends_on": [],
+      "constraints": ["reject negative values", "round to 2 decimals"],
+      "allowed_tools": ["write_to_file"],
+      "estimated_tokens": 1500,
+      "priority": "high",
+      "worker_role": "worker_pricing",
+      "lane": "independent"
+    },
+    {
+      "task_id": "t2_shipping",
+      "description": "Implement mod_shipping.py estimate_shipping_cost with express multiplier.",
+      "depends_on": [],
+      "constraints": ["reject non-positive weight", "round to 2 decimals"],
+      "allowed_tools": ["write_to_file"],
+      "estimated_tokens": 1500,
+      "priority": "high",
+      "worker_role": "worker_shipping",
+      "lane": "independent"
+    },
+    {
+      "task_id": "t3_register",
+      "description": "Register pricing and shipping handlers inside registry.py preserving existing entries.",
+      "depends_on": ["t1_pricing", "t2_shipping"],
+      "constraints": ["preserve existing entries", "importable together"],
+      "allowed_tools": ["view_file", "replace_file_content"],
+      "shared_resources": ["registry.py"],
+      "estimated_tokens": 1200,
+      "priority": "normal",
+      "worker_role": "integrator",
+      "lane": "shared"
+    }
+  ]
+}

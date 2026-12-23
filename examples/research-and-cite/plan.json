@@ -1,0 +1,33 @@
+{
+  "plan_id": "tpl_research_and_cite_v1",
+  "goal": "Gather verified facts from source notes, audit claims, and write a concise executive brief",
+  "token_budget": 12000,
+  "deadline_ms": 180000,
+  "tasks": [
+    {
+      "task_id": "t1_gather_facts",
+      "description": "Extract key figures, dates, and quotes from source_q4.txt without extrapolating.",
+      "depends_on": [],
+      "constraints": ["cite source_q4.txt for every figure", "no speculation"],
+      "allowed_tools": ["view_file"],
+      "input_refs": ["examples/research-and-cite/source_q4.txt"],
+      "evidence_refs": ["source_q4.txt"],
+      "estimated_tokens": 2000,
+      "priority": "high",
+      "worker_role": "researcher",
+      "lane": "independent"
+    },
+    {
+      "task_id": "t2_write_brief",
+      "description": "Draft a clear, plain-English executive summary under 200 words using only verified t1_gather_facts.",
+      "depends_on": ["t1_gather_facts"],
+      "constraints": ["under 200 words", "cite source_q4.txt", "plain English"],
+      "allowed_tools": [],
+      "evidence_refs": ["source_q4.txt"],
+      "estimated_tokens": 1800,
+      "priority": "normal",
+      "worker_role": "writer",
+      "lane": "shared"
+    }
+  ]
+}

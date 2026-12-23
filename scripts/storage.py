@@ -67,6 +67,57 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def fingerprint_inputs(
+    input_refs: list[str] | None = None,
+    *,
+    artifact_store: "ArtifactStore | None" = None,
+    base_dir: Path | None = None,
+) -> dict[str, str]:
+    """Compute content SHA-256 fingerprints for local files and blob:// inputs.
+
+    Symbolic refs (not matching a file or blob:// artifact) map to "symbolic".
+    Missing previously-fingerprinted files map to "missing" so caches invalidate cleanly.
+    """
+    fingerprints: dict[str, str] = {}
+    for raw in sorted({r.strip() for r in (input_refs or []) if r.strip()}):
+        if raw.startswith(BLOB_PREFIX):
+            if artifact_store is not None:
+                try:
+                    data = artifact_store.get_bytes(raw, verify_integrity=False)
+                    fingerprints[raw] = sha256_bytes(data)
+                    continue
+                except (FileNotFoundError, UnsafeArtifactURIError):
+                    fingerprints[raw] = "missing"
+                    continue
+            fingerprints[raw] = "symbolic"
+            continue
+
+        candidate = Path(raw)
+        if not candidate.is_absolute() and base_dir is not None:
+            candidate = base_dir / candidate
+        if candidate.is_file():
+            fingerprints[raw] = sha256_bytes(candidate.read_bytes())
+        else:
+            fingerprints[raw] = "symbolic"
+    return fingerprints
+
+
+def _fingerprints_match(
+    stored: dict[str, str] | None,
+    current: dict[str, str] | None,
+) -> bool:
+    """Return False if any previously hashed real file/blob changed or vanished."""
+    if not stored:
+        return True
+    curr = current or {}
+    for ref, old_fp in stored.items():
+        if old_fp == "symbolic":
+            continue
+        if curr.get(ref) != old_fp:
+            return False
+    return True
+
+
 def canonical_cache_key(
     goal: str,
     constraints: list[str] | None = None,
@@ -82,6 +133,29 @@ def canonical_cache_key(
         "goal": normalized_goal,
         "constraints": normalized_constraints,
         "input_refs": normalized_refs,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return sha256_bytes(canonical.encode("utf-8")), payload
+
+
+def canonical_subtask_key(
+    description: str,
+    *,
+    constraints: list[str] | None = None,
+    input_refs: list[str] | None = None,
+    evidence_refs: list[str] | None = None,
+    input_fingerprints: dict[str, str] | None = None,
+    dep_hashes: dict[str, str] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Compute canonical SHA-256 key for reusing an individual verified subtask."""
+    normalized_desc = " ".join(description.strip().casefold().split())
+    payload = {
+        "description": normalized_desc,
+        "constraints": sorted({c.strip() for c in (constraints or []) if c.strip()}),
+        "input_refs": sorted({r.strip() for r in (input_refs or []) if r.strip()}),
+        "evidence_refs": sorted({e.strip() for e in (evidence_refs or []) if e.strip()}),
+        "input_fingerprints": dict(sorted((input_fingerprints or {}).items())),
+        "dep_hashes": dict(sorted((dep_hashes or {}).items())),
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return sha256_bytes(canonical.encode("utf-8")), payload
@@ -235,7 +309,7 @@ class ArtifactStore:
 
 
 class Tier1Cache:
-    """Shared exact-match SHA-256 cache with optional TTL expiry."""
+    """Shared exact-match SHA-256 cache with TTL expiry and file-change detection."""
 
     def __init__(self, state_root: Path) -> None:
         self.cache_dir = state_root / "cache"
@@ -249,6 +323,7 @@ class Tier1Cache:
         constraints: list[str] | None = None,
         input_refs: list[str] | None = None,
         *,
+        input_fingerprints: dict[str, str] | None = None,
         current_time_ms: int | None = None,
     ) -> dict[str, Any] | None:
         key, _ = canonical_cache_key(goal, constraints, input_refs)
@@ -260,6 +335,15 @@ class Tier1Cache:
         ts = current_time_ms if current_time_ms is not None else now_ms()
         if expires_at is not None and ts >= int(expires_at):
             return None
+        stored_fp = entry.get("input_fingerprints")
+        if stored_fp:
+            current_fp = (
+                input_fingerprints
+                if input_fingerprints is not None
+                else fingerprint_inputs(input_refs)
+            )
+            if not _fingerprints_match(stored_fp, current_fp):
+                return None
         return entry
 
     def put(
@@ -269,15 +353,22 @@ class Tier1Cache:
         *,
         constraints: list[str] | None = None,
         input_refs: list[str] | None = None,
+        input_fingerprints: dict[str, str] | None = None,
         ttl_ms: int | None = None,
         source_run_id: str | None = None,
         current_time_ms: int | None = None,
     ) -> dict[str, Any]:
         key, normalized = canonical_cache_key(goal, constraints, input_refs)
         ts = current_time_ms if current_time_ms is not None else now_ms()
+        fps = (
+            input_fingerprints
+            if input_fingerprints is not None
+            else fingerprint_inputs(input_refs)
+        )
         entry = {
             "cache_key": key,
             "normalized_request": normalized,
+            "input_fingerprints": fps,
             "result": result,
             "source_run_id": source_run_id,
             "stored_at": utc_now_iso(),
@@ -286,6 +377,102 @@ class Tier1Cache:
         }
         atomic_write_json(self._entry_path(key), entry)
         return entry
+
+
+class SubtaskCache:
+    """Partial cache storing verified individual subtask artifacts for reuse."""
+
+    def __init__(self, state_root: Path) -> None:
+        self.cache_dir = state_root / "subtask_cache"
+
+    def _meta_path(self, key: str) -> Path:
+        return self.cache_dir / f"{key}.json"
+
+    def _blob_path(self, key: str) -> Path:
+        return self.cache_dir / f"{key}.blob"
+
+    def get(
+        self,
+        description: str,
+        *,
+        constraints: list[str] | None = None,
+        input_refs: list[str] | None = None,
+        evidence_refs: list[str] | None = None,
+        input_fingerprints: dict[str, str] | None = None,
+        dep_hashes: dict[str, str] | None = None,
+        current_time_ms: int | None = None,
+    ) -> tuple[dict[str, Any], bytes] | None:
+        key, _ = canonical_subtask_key(
+            description,
+            constraints=constraints,
+            input_refs=input_refs,
+            evidence_refs=evidence_refs,
+            input_fingerprints=input_fingerprints,
+            dep_hashes=dep_hashes,
+        )
+        meta_path = self._meta_path(key)
+        blob_path = self._blob_path(key)
+        if not meta_path.exists() or not blob_path.exists():
+            return None
+        meta = read_json(meta_path)
+        expires_at = meta.get("expires_at_ms")
+        ts = current_time_ms if current_time_ms is not None else now_ms()
+        if expires_at is not None and ts >= int(expires_at):
+            return None
+        data = blob_path.read_bytes()
+        if sha256_bytes(data) != meta.get("sha256"):
+            return None
+        if not _fingerprints_match(meta.get("input_fingerprints"), input_fingerprints):
+            return None
+        return meta, data
+
+    def put(
+        self,
+        description: str,
+        content: bytes,
+        *,
+        constraints: list[str] | None = None,
+        input_refs: list[str] | None = None,
+        evidence_refs: list[str] | None = None,
+        input_fingerprints: dict[str, str] | None = None,
+        dep_hashes: dict[str, str] | None = None,
+        score: float = 1.0,
+        estimated_tokens_saved: int = 0,
+        artifact_suffix: str = ".out",
+        ttl_ms: int | None = None,
+        source_run_id: str | None = None,
+        source_task_id: str | None = None,
+        current_time_ms: int | None = None,
+    ) -> dict[str, Any]:
+        key, normalized = canonical_subtask_key(
+            description,
+            constraints=constraints,
+            input_refs=input_refs,
+            evidence_refs=evidence_refs,
+            input_fingerprints=input_fingerprints,
+            dep_hashes=dep_hashes,
+        )
+        ts = current_time_ms if current_time_ms is not None else now_ms()
+        digest = sha256_bytes(content)
+        meta = {
+            "subtask_key": key,
+            "normalized_task": normalized,
+            "input_fingerprints": dict(sorted((input_fingerprints or {}).items())),
+            "dep_hashes": dict(sorted((dep_hashes or {}).items())),
+            "sha256": digest,
+            "size_bytes": len(content),
+            "artifact_suffix": artifact_suffix,
+            "score": score,
+            "estimated_tokens_saved": int(estimated_tokens_saved),
+            "source_run_id": source_run_id,
+            "source_task_id": source_task_id,
+            "stored_at": utc_now_iso(),
+            "stored_at_ms": ts,
+            "expires_at_ms": (ts + ttl_ms) if ttl_ms is not None else None,
+        }
+        atomic_write_bytes(self._blob_path(key), content)
+        atomic_write_json(self._meta_path(key), meta)
+        return meta
 
 
 class RunStore:
@@ -303,6 +490,7 @@ class RunStore:
         self.dlq_path = self.run_dir / "dlq.jsonl"
         self.artifacts = ArtifactStore(self.run_dir)
         self.cache = Tier1Cache(state_root)
+        self.subtask_cache = SubtaskCache(state_root)
 
     def exists(self) -> bool:
         return self.state_path.exists()

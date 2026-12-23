@@ -24,6 +24,7 @@ Read only what the current step needs:
 - Overridable default policy thresholds: [`references/defaults.json`](./references/defaults.json)
 - JSON Schemas (Draft 2020-12): [`references/schemas/`](./references/schemas/)
 - Deterministic CLI engine: [`scripts/toa.py`](./scripts/toa.py)
+- Ready-made starter templates: [`examples/`](./examples/)
 
 ## Quick Antigravity Subagent Bindings
 
@@ -73,7 +74,9 @@ python3 scripts/toa.py route --run-id <correlation_id> --complexity auto --tasks
 python3 scripts/toa.py plan --run-id <correlation_id> --file path/to/plan.json
 ```
 This validates the schema, checks for cycles, verifies budget headroom against
-the reserved QA tokens (`qa_reserve_ratio`), and appends `task.created` events.
+the reserved QA tokens (`qa_reserve_ratio`), automatically reuses unchanged
+verified subtasks from `subtask_cache/` (pass `--no-subtask-cache` to bypass),
+and appends `task.created` events.
 
 ### 4. Pull-Based Dispatch Loop (Coordinator — Adaptive Two-Lane DBR)
 TOA uses **Two-Lane Adaptive WIP** so independent specialists are never needlessly bottlenecked:
@@ -95,11 +98,11 @@ python3 scripts/toa.py submit-worker \
   --run-id <correlation_id> \
   --task-id <task_id> \
   --uri "blob://outputs/<task_id>_v1.md" \
-  --file path/to/worker_output.md \
-  --tokens <actual_tokens_used>
+  --file path/to/worker_output.md
 ```
-*(Individual `artifact-put`, `complete-worker`, and `scan-secrets` commands
-remain available when you need them separately.)*
+*(Omit `--tokens` to auto-estimate from text length `ceil(chars/4)`, or pass
+`--tokens <actual>` to record an exact count. Individual `artifact-put`,
+`complete-worker`, and `scan-secrets` commands remain available.)*
 
 ### 6. Run Verifier (Four-Gate QA — Reuse 1 Instance!)
 - Spawn **`toa-verifier` once per run** via `invoke_subagent` and save its
@@ -113,9 +116,10 @@ remain available when you need them separately.)*
 python3 scripts/toa.py verify \
   --run-id <correlation_id> \
   --task-id <task_id> \
-  --file path/to/verdict.json \
-  --tokens <verifier_tokens_used>
+  --file path/to/verdict.json
 ```
+*(Omit `--tokens` to auto-estimate, or pass `--tokens <actual>`; clean `PASS`
+outputs are cached for partial subtask reuse unless `--no-subtask-cache` is set.)*
 - **`PASS`**: stored in verified output buffer and releases any `shared_resources` lock. Continue pulling downstream tasks.
 - **`REVISE`**: re-dispatch **only** that failing task with its `patch_directives` (up to `max_revisions`); its `shared_resources` lock stays held with rework priority. Never restart already-passed tasks.
 - **`ESCALATE`**: halt affected task, release its lock, and route to Decider for replanning, user clarification, or clean failure report.
@@ -138,7 +142,9 @@ with the full causation trace.
 python3 scripts/toa.py finalize --run-id <correlation_id>
 ```
 Refuses sign-off unless **all** tasks are `PASS` in the verified buffer. When
-accepted, writes the delivery summary and stores the result in Tier 1 cache.
+accepted, writes the delivery summary and stores the result in Tier 1 cache
+(with SHA-256 content fingerprints of referenced local files so changes
+automatically invalidate stale hits).
 
 ## When to Use TOA vs. `/swarm`
 
@@ -146,7 +152,7 @@ accepted, writes the delivery summary and stores the result in Tier 1 cache.
 | --- | --- | --- |
 | Strict token budget & protected QA reserve | **TOA** | Enforces one hard cap + 15% QA reserve across all roles |
 | Guaranteed 4-gate QA & secret-leak blocking | **TOA** | Verifier + redacting scanner run before delivery |
-| Repeat requests at zero AI cost | **TOA** | Tier 1 exact cache returns verified output in 0 LLM calls |
+| Repeat requests at zero AI cost | **TOA** | Tier 1 exact cache (with file-change invalidation) + partial subtask reuse |
 | Surgical rework on failures & error recovery | **TOA** | Re-runs only failing subtask; circuit breaker + DLQ traces |
 | Parallel specialized subtasks (no shared edits) | **TOA** | Independent lane runs up to 12 specialists in parallel with compact handoffs |
 | Up to 20 agents openly collaborating on a board | **`/swarm`** | Shared public message board with `@mention` briefs & helper spawning |
@@ -155,8 +161,13 @@ accepted, writes the delivery summary and stores the result in Tier 1 cache.
 
 ## Verification & Diagnostics
 
+- Generate an offline, self-contained HTML run summary dashboard:
+  ```bash
+  python3 scripts/toa.py report --run-id <correlation_id> --out report.html
+  ```
 - Inspect run health, OR metrics (`L = λW`, `ρ`, `ρ/(1-ρ)`, Kingman `E[Wq]`),
-  per-lane WIP (`independent`, `shared`, `qa_buffer`), budget ledger, overhead %,
+  per-lane WIP (`independent`, `shared`, `qa_buffer`), budget ledger,
+  `spend_sources` (`exact` vs `estimated`), cache savings, overhead %,
   QA reserve, circuit breakers, and DLQ (add global `--verbose` before the
   subcommand for pretty-printed JSON on any command):
   ```bash

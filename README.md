@@ -38,12 +38,14 @@ flowchart LR
 ## Built-In Safeguards (Zero External Dependencies)
 
 - **Python 3 standard library only** — no `pip install`, no database, no paid services.
-- **Tier 1 Exact Cache**: Canonical JSON + SHA-256 key of normalized `{ goal, constraints, input_refs }` with optional TTL expiry (0 LLM calls on repeat requests).
+- **Tier 1 Exact Cache + "File Changed" Check**: Canonical JSON + SHA-256 key of normalized `{ goal, constraints, input_refs }` with optional TTL expiry (0 LLM calls on repeat requests) plus SHA-256 content fingerprints of referenced local files so stale cache entries automatically invalidate when a source file changes.
+- **Partial Subtask Reuse (`SubtaskCache`)**: Clean `PASS` subtasks are cached individually under `<state_dir>/subtask_cache/`. If a plan re-runs and only one downstream step changed, already-verified upstream subtasks are reused instantly (`0` worker calls, `0` verifier calls, `0` tokens) while upstream file changes automatically invalidate dependent tasks.
 - **Two-Lane Adaptive WIP (Queuing Control)**:
   - **Independent Worker Lane**: lets independent specialized workers run wide in parallel (default `independent_wip_max: 12`) with zero artificial throttle.
   - **Shared / Drum Lane**: tightly paces tasks touching shared resources or dependencies (default `shared_wip_max: 3`, `rho_max: 0.80`) with collision locks held **until QA emits `PASS`** (including during `REVISE` rework) so two workers never collide or overwrite unverified edits.
   - **QA Buffer Backpressure**: pauses new dispatches only when waiting reviews hit `qa_buffer_max: 6`, keeping Little's Law (`L = λW`) and Kingman G/G/1 wait times bounded at the bottleneck.
-- **Shared Budget Ledger**: One hard cap across all five roles, a protected QA reserve (`15%` default for Verifier + Decider), and orchestrator overhead throttling above `15%`.
+- **Shared Budget Ledger + Auto Token Counting**: One hard cap across all five roles, a protected QA reserve (`15%` default for Verifier + Decider), and orchestrator overhead throttling above `15%`. Omit `--tokens` on `submit-worker`, `complete-worker`, or `verify` to automatically estimate tokens (`ceil(len(text) / 4)`), tracked separately from exact counts (`spend_sources: {"exact", "estimated"}`).
+- **One-Click Visual HTML Report**: `python3 scripts/toa.py report --run-id <id> --out report.html` generates a zero-dependency, offline dashboard showing task progress, budget/QA reserve bars, overhead %, secret scan status, cache token savings, role spend bars, recent events, and DLQ alerts.
 - **Canonical Envelopes & JSON Schemas**: Draft 2020-12 schemas in [`references/schemas/`](./references/schemas/) validated locally by [`scripts/schemas.py`](./scripts/schemas.py).
 - **Path-Safe Artifacts & Secret Scan**: `blob://` references resolve strictly inside each run's `artifacts/` folder with SHA-256 integrity checks, plus an automated regex secret scanner for Verifier Gate (c).
 - **Token-Diet CLI Output**: Operational commands print tiny single-line JSON confirmations by default (full validated envelopes stay persisted on disk in `messages.jsonl`), keeping manager-AI bookkeeping overhead minimal. Pass `--verbose` (or run `status`) whenever you want full telemetry.
@@ -55,16 +57,22 @@ flowchart LR
 | --- | --- |
 | Strict shared budget + protected 15% QA reserve | **TOA** |
 | Mandatory 4-gate QA & secret-leak blocking | **TOA** |
-| Exact repeat requests at zero AI cost (Tier 1 Cache) | **TOA** |
+| Exact repeat requests at zero AI cost (Tier 1 Cache + file check) | **TOA** |
+| Partial reuse of unchanged verified subtasks | **TOA** |
 | Surgical rework on only the failing step + DLQ traces | **TOA** |
 | Parallel specialized subtasks with no shared edits (up to 12 wide) | **TOA** |
 | Up to 20 agents openly collaborating on a shared message board | **Open swarm (`/swarm`)** |
 | Simultaneous code edits on isolated git branch clones | **Open swarm (`/swarm`)** |
 | Mid-run model switching while preserving worker chat history | **Open swarm (`/swarm`)** |
 
-## Quickstart
+## Quickstart & Starter Templates
 
 Requirements: Python 3.10+ (nothing else to install).
+
+Want to try TOA in under a minute? Check out the 3 ready-made starter templates in [`examples/`](./examples/):
+- [`examples/research-and-cite/`](./examples/research-and-cite/) — grounded brief with citations
+- [`examples/safe-code-change/`](./examples/safe-code-change/) — parallel edits with lock-until-PASS on a shared file
+- [`examples/document-review/`](./examples/document-review/) — release note review with automatic fake-key secret detection + HTML report
 
 ```bash
 # 1. Run the automated test suite
@@ -79,13 +87,16 @@ python3 scripts/toa.py init \
 # 3. Route (Tier 1 cache -> Tier 2 for small 1-4 task runs, Tier 3 for complex)
 python3 scripts/toa.py route --run-id <correlation_id> --tasks 3
 
-# 4. Inspect live OR metrics, per-lane WIP, budget ledger, verified buffer & DLQ
+# 4. Generate a zero-dependency offline visual HTML dashboard
+python3 scripts/toa.py report --run-id <correlation_id> --out report.html
+
+# 5. Inspect live OR metrics, per-lane WIP, budget ledger, verified buffer & DLQ
 python3 scripts/toa.py --verbose status --run-id <correlation_id>
 
-# 5. Validate any JSON payload against TOA schemas
+# 6. Validate any JSON payload against TOA schemas
 python3 scripts/toa.py validate --schema envelope --file path/to/msg.json
 
-# 6. Scan text or a blob:// artifact for leaked secrets
+# 7. Scan text or a blob:// artifact for leaked secrets
 python3 scripts/toa.py scan-secrets --file path/to/output.md
 ```
 
@@ -96,21 +107,22 @@ Global flags: `--state-dir <path>` (default `.toa`), `--verbose` (full pretty-pr
 | Command | Purpose |
 | --- | --- |
 | `init` | Create a new run with goal, constraints, budget, deadline, and optional policy overrides |
-| `route` | Decider Tier 1 cache check and Tier 2 (`--tasks` 1–4 skips Planner) / Tier 3 routing |
-| `plan` | Validate and register a Planner DAG (`plan.schema.json`, cycle check, QA reserve check) |
+| `route` | Decider Tier 1 cache check (with file-change detection) and Tier 2 (`--tasks` 1–4 skips Planner) / Tier 3 routing |
+| `plan` | Validate and register a Planner DAG (reuses cached verified subtasks unless `--no-subtask-cache`) |
 | `dispatch` | Coordinator two-lane DBR pull-gate: assign the next ready subtask (with lock-until-PASS collision locks) |
-| `submit-worker` | **Fast single-shot:** store `blob://` artifact, complete Worker, run secret scan, and emit Verifier handoff |
+| `submit-worker` | **Fast single-shot:** store `blob://` artifact, complete Worker (auto-estimates `--tokens` if omitted), run secret scan, and emit Verifier handoff |
 | `artifact-put` / `artifact-get` | Store or read path-safe `blob://` artifacts with SHA-256 integrity verification |
-| `complete-worker` | Record Worker output & spend and emit compact Verifier handoff |
-| `verify` | Validate Verifier verdict, run secret scan, buffer `PASS`, trigger surgical `REVISE`, or `ESCALATE` |
+| `complete-worker` | Record Worker output & spend (auto-estimates `--tokens` if omitted) and emit compact Verifier handoff |
+| `verify` | Validate Verifier verdict, run secret scan, buffer & cache clean `PASS` (unless `--no-subtask-cache`), trigger surgical `REVISE`, or `ESCALATE` |
 | `fail` | Record structured error frame, update circuit breaker, compute backoff, or route to DLQ |
 | `finalize` | Decider sign-off (only when all tasks are `PASS`) and write Tier 1 cache entry |
-| `status` | Show task counts, per-lane WIP (`independent`, `shared`, `qa_buffer`), OR metrics, budget, breakers, and DLQ |
+| `report` | Generate a self-contained, offline HTML run summary dashboard (`--out <path>`) |
+| `status` | Show task counts, per-lane WIP (`independent`, `shared`, `qa_buffer`), OR metrics, budget (`spend_sources`), cache savings, breakers, and DLQ |
 | `dlq` | Inspect Dead-Letter Queue entries and causation traces |
 | `heartbeat` | Record an `agent.heartbeat` lifecycle event |
 | `validate` | Validate JSON against `envelope`, `verifier`, `error_frame`, `event`, or `plan` schemas |
 | `scan-secrets` | Redacting secret scan for Verifier Gate (c) |
-| `cache-get` | Query the shared Tier 1 cache directly |
+| `cache-get` | Query the shared Tier 1 cache directly (honors file-change fingerprints) |
 
 ## Repository Structure
 
@@ -120,6 +132,11 @@ team-of-agents/
 ├── README.md                 # Overview, diagram, quickstart & CLI reference
 ├── LICENSE                   # MIT License
 ├── .github/workflows/ci.yml  # Automated test & schema validation CI
+├── examples/                 # 3 ready-made starter templates & 1-minute demo
+│   ├── README.md
+│   ├── research-and-cite/
+│   ├── safe-code-change/
+│   └── document-review/
 ├── references/
 │   ├── defaults.json         # Overridable policy defaults
 │   ├── protocol.md           # Platform-agnostic protocol specification
@@ -129,7 +146,8 @@ team-of-agents/
 │   ├── toa.py                # CLI entry point (compact token-diet default)
 │   ├── runtime.py            # Closed-loop orchestration engine
 │   ├── or_engine.py          # Little's Law, Kingman G/G/1, two-lane DBR & budget ledger
-│   ├── storage.py            # Atomic JSON/JSONL, locks, blob:// store & Tier 1 cache
+│   ├── storage.py            # Atomic JSON/JSONL, locks, blob:// store, Tier 1 & subtask caches
+│   ├── report.py             # Offline self-contained HTML dashboard generator
 │   ├── fault_tolerance.py    # Backoff + jitter, circuit breaker & error triage
 │   ├── hygiene.py            # Sensitive-data secret scanner (redacting)
 │   └── schemas.py            # Zero-dependency JSON Schema validator

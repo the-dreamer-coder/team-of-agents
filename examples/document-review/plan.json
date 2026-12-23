@@ -1,0 +1,32 @@
+{
+  "plan_id": "tpl_document_review_v1",
+  "goal": "Review a draft announcement for tone, factual accuracy, and accidentally leaked secrets",
+  "token_budget": 10000,
+  "deadline_ms": 180000,
+  "tasks": [
+    {
+      "task_id": "t1_secret_check",
+      "description": "Check sample_doc.md for exposed API keys, passwords, or private tokens.",
+      "depends_on": [],
+      "constraints": ["no leaked secrets", "redact any findings"],
+      "allowed_tools": ["view_file"],
+      "input_refs": ["examples/document-review/sample_doc.md"],
+      "estimated_tokens": 1000,
+      "priority": "high",
+      "worker_role": "safety_reviewer",
+      "lane": "independent"
+    },
+    {
+      "task_id": "t2_tone_review",
+      "description": "Suggest concise clarity and plain-English improvements for sample_doc.md under 120 words.",
+      "depends_on": [],
+      "constraints": ["plain English", "under 120 words", "no leaked secrets"],
+      "allowed_tools": ["view_file"],
+      "input_refs": ["examples/document-review/sample_doc.md"],
+      "estimated_tokens": 1200,
+      "priority": "normal",
+      "worker_role": "editor",
+      "lane": "independent"
+    }
+  ]
+}
