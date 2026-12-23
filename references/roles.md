@@ -34,7 +34,7 @@ TOA uses **five distinct roles** with strict context and tool boundaries. Every 
 - **Responsibility**: Single execution constraint in the hub-and-spoke loop.
 - **Inputs**: Validated plan (or single Tier 2 task), verified output buffer, OR admission telemetry, circuit breaker states.
 - **Allowed Actions**:
-  - Pull ready tasks (all `depends_on` verified in buffer) **only** when `active_wip < wip_max`, `ρ < rho_max`, overhead is within budget, and target agent circuit breaker is not open.
+  - Pull ready tasks (all `depends_on` verified in buffer) using **Two-Lane Adaptive WIP**: independent workers run wide up to `independent_wip_max` (default `12`), while shared-lane tasks enforce `shared_wip_max` (default `3`), `ρ < rho_max`, and `shared_resources` collision locks; pause new dispatches when `awaiting_verification >= qa_buffer_max` (default `6`).
   - Dispatch scoped envelopes to Workers (`toa.py dispatch`).
   - Maintain the verified output buffer so downstream Workers never block on upstream retries.
   - Send compact handoffs to Verifier (`{ task_id, constraints[], candidate_output_ref, evidence_refs[] }`).

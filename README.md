@@ -39,14 +39,27 @@ flowchart LR
 
 - **Python 3 standard library only** — no `pip install`, no database, no paid services.
 - **Tier 1 Exact Cache**: Canonical JSON + SHA-256 key of normalized `{ goal, constraints, input_refs }` with optional TTL expiry (0 LLM calls on repeat requests).
-- **Queuing Control**:
-  - Little's Law WIP tracking (`L = λW`).
-  - Baseline utilization factor `ρ / (1 − ρ)` **and** full Kingman G/G/1 wait-time estimate `((c_a² + c_s²) / 2) × (ρ / (1 − ρ)) × τ`.
-  - Drum-Buffer-Rope pull-based slot gating before `ρ` approaches `1.0`.
+- **Two-Lane Adaptive WIP (Queuing Control)**:
+  - **Independent Worker Lane**: lets independent specialized workers run wide in parallel (default `independent_wip_max: 12`) with zero artificial throttle.
+  - **Shared / Drum Lane**: tightly paces tasks touching shared resources or dependencies (default `shared_wip_max: 3`, `rho_max: 0.80`) with collision locks so two workers never edit the same resource at once.
+  - **QA Buffer Backpressure**: pauses new dispatches only when waiting reviews hit `qa_buffer_max: 6`, keeping Little's Law (`L = λW`) and Kingman G/G/1 wait times bounded at the bottleneck.
 - **Shared Budget Ledger**: One hard cap across all five roles, a protected QA reserve (`15%` default for Verifier + Decider), and orchestrator overhead throttling above `15%`.
 - **Canonical Envelopes & JSON Schemas**: Draft 2020-12 schemas in [`references/schemas/`](./references/schemas/) validated locally by [`scripts/schemas.py`](./scripts/schemas.py).
 - **Path-Safe Artifacts & Secret Scan**: `blob://` references resolve strictly inside each run's `artifacts/` folder with SHA-256 integrity checks, plus an automated regex secret scanner for Verifier Gate (c).
 - **Fault Tolerance**: Exponential backoff with jitter, per-agent circuit breaker, optimistic version locking (`expected_version`), append-only lifecycle events (`events.jsonl`), and Dead-Letter Queue (`dlq.jsonl`) with full causation traces.
+
+## When to Use TOA vs. Open-Board Swarms (e.g., `/swarm`)
+
+| Need | Best Fit |
+| --- | --- |
+| Strict shared budget + protected 15% QA reserve | **TOA** |
+| Mandatory 4-gate QA & secret-leak blocking | **TOA** |
+| Exact repeat requests at zero AI cost (Tier 1 Cache) | **TOA** |
+| Surgical rework on only the failing step + DLQ traces | **TOA** |
+| Parallel specialized subtasks with no shared edits (up to 12 wide) | **TOA** |
+| Up to 20 agents openly collaborating on a shared message board | **Open swarm (`/swarm`)** |
+| Simultaneous code edits on isolated git branch clones | **Open swarm (`/swarm`)** |
+| Mid-run model switching while preserving worker chat history | **Open swarm (`/swarm`)** |
 
 ## Quickstart
 
@@ -65,7 +78,7 @@ python3 scripts/toa.py init \
 # 3. Route (Tier 1 cache check -> Tier 2 simple or Tier 3 complex)
 python3 scripts/toa.py route --run-id <correlation_id>
 
-# 4. Inspect live OR metrics, budget ledger, verified buffer & DLQ
+# 4. Inspect live OR metrics, per-lane WIP, budget ledger, verified buffer & DLQ
 python3 scripts/toa.py status --run-id <correlation_id>
 
 # 5. Validate any JSON payload against TOA schemas
@@ -82,13 +95,13 @@ python3 scripts/toa.py scan-secrets --file path/to/output.md
 | `init` | Create a new run with goal, constraints, budget, deadline, and optional policy overrides |
 | `route` | Decider Tier 1 cache check and Tier 2 / Tier 3 admission routing |
 | `plan` | Validate and register a Planner DAG (`plan.schema.json`, cycle check, QA reserve check) |
-| `dispatch` | Coordinator DBR pull-gate: assign the next ready subtask to a scoped Worker |
+| `dispatch` | Coordinator two-lane DBR pull-gate: assign the next ready subtask (with collision locks) |
 | `artifact-put` / `artifact-get` | Store or read path-safe `blob://` artifacts with SHA-256 integrity verification |
 | `complete-worker` | Record Worker output & spend and emit compact Verifier handoff |
 | `verify` | Validate Verifier verdict, run secret scan, buffer `PASS`, trigger surgical `REVISE`, or `ESCALATE` |
 | `fail` | Record structured error frame, update circuit breaker, compute backoff, or route to DLQ |
 | `finalize` | Decider sign-off (only when all tasks are `PASS`) and write Tier 1 cache entry |
-| `status` | Show task counts, Little's Law, Kingman wait time, budget/overhead, breakers, and DLQ count |
+| `status` | Show task counts, per-lane WIP (`independent`, `shared`, `qa_buffer`), OR metrics, budget, breakers, and DLQ |
 | `dlq` | Inspect Dead-Letter Queue entries and causation traces |
 | `heartbeat` | Record an `agent.heartbeat` lifecycle event |
 | `validate` | Validate JSON against `envelope`, `verifier`, `error_frame`, `event`, or `plan` schemas |
@@ -111,7 +124,7 @@ team-of-agents/
 ├── scripts/
 │   ├── toa.py                # CLI entry point
 │   ├── runtime.py            # Closed-loop orchestration engine
-│   ├── or_engine.py          # Little's Law, Kingman G/G/1, DBR & budget ledger
+│   ├── or_engine.py          # Little's Law, Kingman G/G/1, two-lane DBR & budget ledger
 │   ├── storage.py            # Atomic JSON/JSONL, locks, blob:// store & Tier 1 cache
 │   ├── fault_tolerance.py    # Backoff + jitter, circuit breaker & error triage
 │   ├── hygiene.py            # Sensitive-data secret scanner (redacting)
@@ -128,8 +141,10 @@ This repository has [`SKILL.md`](./SKILL.md) at the root, so it doubles directly
 
 All defaults live in [`references/defaults.json`](./references/defaults.json) and can be overridden with `--policy-file`:
 
-- `wip_max`: `3`
-- `rho_max`: `0.80`
+- `independent_wip_max`: `12` (parallel independent specialists)
+- `shared_wip_max` / `wip_max`: `3` (shared Drum lane)
+- `qa_buffer_max`: `6` (max outputs waiting for Verifier before pausing dispatches)
+- `rho_max`: `0.80` (applies to the shared Drum lane)
 - `overhead_max_ratio`: `0.15` (15%)
 - `qa_reserve_ratio`: `0.15` (15%)
 - `max_retries`: `2`, `max_revisions`: `2`

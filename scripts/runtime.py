@@ -19,6 +19,7 @@ from .hygiene import scan_text
 from .or_engine import (
     compute_budget_summary,
     compute_queue_metrics,
+    compute_two_lane_metrics,
     evaluate_admission,
 )
 from .schemas import assert_valid
@@ -49,6 +50,40 @@ def _add_spend(state: dict[str, Any], role: str, tokens: int) -> None:
         raise ValueError("tokens must be non-negative")
     spend = state.setdefault("spend_by_role", {})
     spend[role] = int(spend.get(role, 0)) + int(tokens)
+
+
+def _task_lane(task: dict[str, Any]) -> str:
+    explicit = task.get("lane")
+    if explicit in ("independent", "shared"):
+        return explicit
+    if task.get("shared_resources") or task.get("depends_on"):
+        return "shared"
+    return "independent"
+
+
+def _lane_wip_counts(state: dict[str, Any]) -> tuple[int, int, int]:
+    """Return (independent_in_progress, shared_in_progress, awaiting_verification)."""
+    independent_wip = 0
+    shared_wip = 0
+    awaiting_qa = 0
+    for task in state.get("tasks", {}).values():
+        status = task.get("status")
+        if status == "awaiting_verification":
+            awaiting_qa += 1
+        elif status == "in_progress":
+            if _task_lane(task) == "independent":
+                independent_wip += 1
+            else:
+                shared_wip += 1
+    return independent_wip, shared_wip, awaiting_qa
+
+
+def _active_shared_resources(state: dict[str, Any]) -> set[str]:
+    locked: set[str] = set()
+    for task in state.get("tasks", {}).values():
+        if task.get("status") == "in_progress":
+            locked.update(task.get("shared_resources", []))
+    return locked
 
 
 def _active_wip(state: dict[str, Any]) -> int:
@@ -376,6 +411,8 @@ def register_plan(
             "estimated_tokens": int(spec["estimated_tokens"]),
             "priority": spec.get("priority", "normal"),
             "worker_role": spec.get("worker_role", f"worker_{tid}"),
+            "lane": _task_lane(spec),
+            "shared_resources": list(dict.fromkeys(spec.get("shared_resources", []))),
             "status": "ready",
             "attempts": 0,
             "revisions": 0,
@@ -408,7 +445,12 @@ def register_plan(
         store.append_event(
             "task.created",
             "planner",
-            {"depends_on": tstate["depends_on"], "estimated_tokens": tstate["estimated_tokens"]},
+            {
+                "depends_on": tstate["depends_on"],
+                "estimated_tokens": tstate["estimated_tokens"],
+                "lane": tstate["lane"],
+                "shared_resources": tstate["shared_resources"],
+            },
             task_id=tid,
             causation_id=msg["message_id"],
         )
@@ -433,7 +475,7 @@ def dispatch_next(
     current_time_ms: int | None = None,
     expected_version: int | None = None,
 ) -> dict[str, Any]:
-    """Coordinator DBR pull-gate: dispatch one ready subtask to a scoped Worker."""
+    """Coordinator adaptive two-lane DBR pull-gate: dispatch one ready subtask."""
     store = RunStore(state_root, correlation_id)
     state = store.load_state()
     ver = expected_version if expected_version is not None else state["version"]
@@ -459,42 +501,103 @@ def dispatch_next(
         }
 
     candidates.sort(key=lambda item: (_priority_rank(item["priority"]), item["task_id"]))
-    chosen = candidates[0]
-    target_agent = agent_id or chosen["worker_role"]
-
-    if not is_agent_available(state.get("circuit_breakers", {}), target_agent, ts_ms):
-        breaker = get_breaker_state(state.get("circuit_breakers", {}), target_agent, ts_ms)
+    ind_wip, sh_wip, awaiting_qa = _lane_wip_counts(state)
+    qa_buffer_max = int(policy.get("qa_buffer_max", 6))
+    if awaiting_qa >= qa_buffer_max:
         return {
             "correlation_id": correlation_id,
             "dispatched": False,
-            "reason": f"Circuit breaker OPEN for agent '{target_agent}'",
-            "task_id": chosen["task_id"],
-            "circuit_breaker": breaker,
+            "reason": (
+                f"QA buffer full ({awaiting_qa}/{qa_buffer_max}); "
+                "verify waiting outputs before pulling more work"
+            ),
+            "awaiting_qa": awaiting_qa,
+            "qa_buffer_max": qa_buffer_max,
         }
+    locked_resources = _active_shared_resources(state)
 
-    admission = evaluate_admission(
-        active_wip=_active_wip(state),
-        total_budget=state["total_budget"],
-        spend_by_role=state["spend_by_role"],
-        estimated_tokens=chosen["estimated_tokens"] + coordinator_tokens,
-        role="worker",
-        policy=policy,
-        priority=chosen["priority"],
-        check_wip=True,
-    )
-    if not admission["allowed"]:
-        return {
+    chosen: dict[str, Any] | None = None
+    target_agent = ""
+    admission: dict[str, Any] | None = None
+    chosen_lane = "shared"
+    first_block: dict[str, Any] | None = None
+
+    for cand in candidates:
+        cand_agent = agent_id or cand["worker_role"]
+        cand_lane = _task_lane(cand)
+        cand_resources = set(cand.get("shared_resources", []))
+
+        if not is_agent_available(state.get("circuit_breakers", {}), cand_agent, ts_ms):
+            breaker = get_breaker_state(state.get("circuit_breakers", {}), cand_agent, ts_ms)
+            if first_block is None:
+                first_block = {
+                    "correlation_id": correlation_id,
+                    "dispatched": False,
+                    "reason": f"Circuit breaker OPEN for agent '{cand_agent}'",
+                    "task_id": cand["task_id"],
+                    "lane": cand_lane,
+                    "circuit_breaker": breaker,
+                }
+            continue
+
+        conflict = sorted(cand_resources & locked_resources)
+        if conflict:
+            if first_block is None:
+                first_block = {
+                    "correlation_id": correlation_id,
+                    "dispatched": False,
+                    "reason": f"Shared resource conflict on {', '.join(conflict)}",
+                    "task_id": cand["task_id"],
+                    "lane": cand_lane,
+                    "conflicting_resources": conflict,
+                }
+            continue
+
+        cand_admission = evaluate_admission(
+            active_wip=_active_wip(state),
+            total_budget=state["total_budget"],
+            spend_by_role=state["spend_by_role"],
+            estimated_tokens=cand["estimated_tokens"] + coordinator_tokens,
+            role="worker",
+            policy=policy,
+            priority=cand["priority"],
+            check_wip=True,
+            lane=cand_lane,
+            independent_wip=ind_wip,
+            shared_wip=sh_wip,
+            awaiting_qa=awaiting_qa,
+        )
+        if not cand_admission["allowed"]:
+            if first_block is None:
+                first_block = {
+                    "correlation_id": correlation_id,
+                    "dispatched": False,
+                    "reason": "; ".join(cand_admission["reasons"]),
+                    "task_id": cand["task_id"],
+                    "lane": cand_lane,
+                    "admission": cand_admission,
+                }
+            continue
+
+        chosen = cand
+        target_agent = cand_agent
+        chosen_lane = cand_lane
+        admission = cand_admission
+        break
+
+    if chosen is None or admission is None:
+        return first_block or {
             "correlation_id": correlation_id,
             "dispatched": False,
-            "reason": "; ".join(admission["reasons"]),
-            "task_id": chosen["task_id"],
-            "admission": admission,
+            "reason": "No admissible ready tasks",
+            "active_wip": _active_wip(state),
         }
 
     _add_spend(state, "coordinator", coordinator_tokens)
     chosen["attempts"] += 1
     chosen["status"] = "in_progress"
     chosen["assigned_agent"] = target_agent
+    chosen["lane"] = chosen_lane
     state["status"] = "running"
 
     # Pull upstream verified artifact URIs as explicit input references (no chatter!)
@@ -512,6 +615,8 @@ def dispatch_next(
         "evidence_refs": chosen["evidence_refs"],
         "patch_directives": chosen["patch_directives"],
         "attempt": chosen["attempts"],
+        "lane": chosen_lane,
+        "shared_resources": list(chosen.get("shared_resources", [])),
     }
 
     msg = store.append_message(
@@ -531,14 +636,14 @@ def dispatch_next(
     store.append_event(
         "task.assigned",
         "coordinator",
-        {"agent": target_agent, "attempt": chosen["attempts"]},
+        {"agent": target_agent, "attempt": chosen["attempts"], "lane": chosen_lane},
         task_id=chosen["task_id"],
         causation_id=msg["message_id"],
     )
     store.append_event(
         "task.started",
         target_agent,
-        {"attempt": chosen["attempts"]},
+        {"attempt": chosen["attempts"], "lane": chosen_lane},
         task_id=chosen["task_id"],
         causation_id=msg["message_id"],
     )
@@ -548,10 +653,13 @@ def dispatch_next(
         "dispatched": True,
         "task_id": chosen["task_id"],
         "agent_id": target_agent,
+        "lane": chosen_lane,
+        "shared_resources": list(chosen.get("shared_resources", [])),
         "message_id": msg["message_id"],
         "worker_brief": worker_brief,
         "warnings": admission["warnings"],
         "queue": admission["queue"],
+        "lanes": admission["lanes"],
     }
 
 
@@ -943,6 +1051,16 @@ def get_status(
         s = task["status"]
         counts[s] = counts.get(s, 0) + 1
 
+    ind_wip, sh_wip, awaiting_qa = _lane_wip_counts(state)
+    lanes = compute_two_lane_metrics(
+        independent_wip=ind_wip,
+        shared_wip=sh_wip,
+        awaiting_qa=awaiting_qa,
+        policy=policy,
+        ca=ca,
+        cs=cs,
+        mean_service_time_ms=mean_service_time_ms,
+    )
     queue = compute_queue_metrics(
         _active_wip(state),
         policy,
@@ -963,6 +1081,7 @@ def get_status(
         "task_counts": counts,
         "verified_buffer": state["verified_buffer"],
         "queue": queue,
+        "lanes": lanes,
         "budget": budget,
         "circuit_breakers": state["circuit_breakers"],
         "event_count": len(events),

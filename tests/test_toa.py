@@ -538,5 +538,146 @@ class TestEndToEndClosedLoop(unittest.TestCase):
             self.assertTrue(json.loads(proc.stdout)["valid"])
 
 
+class TestTwoLaneAdaptiveWIP(unittest.TestCase):
+    def test_twelve_independent_workers_dispatch_without_wip3_bottleneck(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_run(root, goal="12 independent summaries", budget=50000, correlation_id="run_fan12")
+            route_run(root, "run_fan12", complexity="complex")
+            tasks = [
+                {
+                    "task_id": f"t{i:02d}",
+                    "description": f"Summarize doc {i}",
+                    "depends_on": [],
+                    "constraints": ["short"],
+                    "allowed_tools": ["read"],
+                    "estimated_tokens": 500,
+                }
+                for i in range(1, 14)  # 13 independent tasks; default cap is 12
+            ]
+            register_plan(
+                root,
+                "run_fan12",
+                {
+                    "plan_id": "p_fan12",
+                    "goal": "12 independent summaries",
+                    "token_budget": 40000,
+                    "deadline_ms": 120000,
+                    "tasks": tasks,
+                },
+            )
+            dispatched = []
+            for _ in range(12):
+                res = dispatch_next(root, "run_fan12")
+                self.assertTrue(res["dispatched"], f"Expected dispatch to succeed: {res}")
+                self.assertEqual(res["lane"], "independent")
+                dispatched.append(res["task_id"])
+            self.assertEqual(len(dispatched), 12)
+
+            # 13th independent task hits independent_wip_max=12
+            blocked = dispatch_next(root, "run_fan12")
+            self.assertFalse(blocked["dispatched"])
+            self.assertIn("Independent WIP cap reached", blocked["reason"])
+
+            status = get_status(root, "run_fan12")
+            self.assertEqual(status["lanes"]["independent"]["active_wip"], 12)
+            self.assertEqual(status["lanes"]["shared"]["active_wip"], 0)
+
+    def test_qa_buffer_backpressure_and_shared_resource_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_run(root, goal="locks and qa buffer", budget=50000, correlation_id="run_lock")
+            route_run(root, "run_lock", complexity="complex")
+            tasks = [
+                {
+                    "task_id": "a_edit_1",
+                    "description": "Edit auth.py part 1",
+                    "depends_on": [],
+                    "constraints": [],
+                    "allowed_tools": ["write"],
+                    "shared_resources": ["auth.py"],
+                    "estimated_tokens": 500,
+                    "priority": "high",
+                },
+                {
+                    "task_id": "b_edit_2",
+                    "description": "Edit auth.py part 2",
+                    "depends_on": [],
+                    "constraints": [],
+                    "allowed_tools": ["write"],
+                    "shared_resources": ["auth.py"],
+                    "estimated_tokens": 500,
+                    "priority": "high",
+                },
+                {
+                    "task_id": "c_ind_1",
+                    "description": "Independent read 1",
+                    "depends_on": [],
+                    "constraints": [],
+                    "allowed_tools": ["read"],
+                    "estimated_tokens": 500,
+                    "priority": "normal",
+                },
+            ]
+            # Add 5 more independent tasks to test qa_buffer_max=6
+            for i in range(2, 8):
+                tasks.append(
+                    {
+                        "task_id": f"c_ind_{i}",
+                        "description": f"Independent read {i}",
+                        "depends_on": [],
+                        "constraints": [],
+                        "allowed_tools": ["read"],
+                        "estimated_tokens": 500,
+                        "priority": "normal",
+                    }
+                )
+            register_plan(
+                root,
+                "run_lock",
+                {
+                    "plan_id": "p_lock",
+                    "goal": "locks and qa buffer",
+                    "token_budget": 40000,
+                    "deadline_ms": 120000,
+                    "tasks": tasks,
+                },
+            )
+
+            # First dispatch locks auth.py in shared lane
+            d1 = dispatch_next(root, "run_lock")
+            self.assertEqual(d1["task_id"], "a_edit_1")
+            self.assertEqual(d1["lane"], "shared")
+
+            # Second dispatch SKIPS b_edit_2 (auth.py locked!) and pulls c_ind_1 (no head-of-line blocking!)
+            d2 = dispatch_next(root, "run_lock")
+            self.assertTrue(d2["dispatched"])
+            self.assertEqual(d2["task_id"], "c_ind_1")
+            self.assertEqual(d2["lane"], "independent")
+
+            # Explicitly targeting b_edit_2 still reports the shared_resources conflict
+            blocked_lock = dispatch_next(root, "run_lock", task_id="b_edit_2")
+            self.assertFalse(blocked_lock["dispatched"])
+            self.assertIn("auth.py", blocked_lock["reason"])
+
+            # Complete 6 tasks into awaiting_verification -> hits qa_buffer_max=6
+            store = RunStore(root, "run_lock")
+            for idx in range(1, 6):
+                d = dispatch_next(root, "run_lock")
+                self.assertTrue(d["dispatched"])
+                tid = d["task_id"]
+                uri = f"blob://outputs/{tid}.md"
+                store.artifacts.put_text(uri, "clean")
+                complete_worker(root, "run_lock", task_id=tid, artifact_uri=uri, tokens=100)
+            uri1 = "blob://outputs/c_ind_1.md"
+            store.artifacts.put_text(uri1, "clean")
+            complete_worker(root, "run_lock", task_id="c_ind_1", artifact_uri=uri1, tokens=100)
+
+            # Now awaiting_qa == 6 -> new dispatches pause to protect Verifier Drum
+            qa_blocked = dispatch_next(root, "run_lock")
+            self.assertFalse(qa_blocked["dispatched"])
+            self.assertIn("QA buffer full", qa_blocked["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -29,13 +29,16 @@ Default thresholds live in [`defaults.json`](./defaults.json) and can be overrid
   - `c_s` = coefficient of variation of service times
   - `ρ` = utilization ratio
   - `τ` = mean service time (`ms`)
-- Throttle new dispatches when `ρ >= rho_max` (default `0.80`) or `active_wip >= wip_max` (default `3`).
+- **Two-Lane Adaptive WIP (Don't throttle independent specialists!)**:
+  - **Independent Lane** (`lane: "independent"`, auto-selected when a task has no `depends_on` and no `shared_resources`): scales wide up to `independent_wip_max` (default `12`) specialized workers in parallel with zero premature `ρ` throttling.
+  - **Shared / Drum Lane** (`lane: "shared"`, auto-selected when a task has `depends_on` or `shared_resources`): enforces `shared_wip_max` (default `3`), `ρ < rho_max` (default `0.80`), and resource-collision locks so two workers never mutate the same target at once.
+  - **QA Buffer Backpressure**: pauses new dispatches only when `awaiting_verification >= qa_buffer_max` (default `6`), protecting the Verifier Drum from pile-ups.
 - Defer or reject low-value subtasks if variance spikes or orchestrator token overhead (`decider + planner + coordinator`) exceeds `overhead_max_ratio` (default `15%`) of the total budget.
 
 ### 2.2 Theory of Constraints (Drum-Buffer-Rope)
-- **Drum**: Coordinator synthesis capacity paces the entire loop.
+- **Drum**: Coordinator synthesis + Verifier QA capacity paces the shared lane and QA buffer.
 - **Buffer**: Verified outputs are persisted in the run's verified output buffer so downstream Workers never stall on upstream retries.
-- **Rope**: Pull new work only when a WIP slot opens (`active_wip < wip_max`), all dependencies are present in the verified output buffer, and the target agent's circuit breaker is closed (or ready for half-open probe).
+- **Rope**: Pull new work when its lane slot opens, its `shared_resources` are unlocked, `awaiting_verification < qa_buffer_max`, all dependencies are verified, and the target agent's circuit breaker is closed (or ready for half-open probe).
 
 ### 2.3 Shared Budget Ledger (Global vs. Local Optimality)
 - All five roles draw from **one shared token budget** and **one global deadline**.

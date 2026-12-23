@@ -72,15 +72,18 @@ python3 scripts/toa.py plan --run-id <correlation_id> --file path/to/plan.json
 This validates the schema, checks for cycles, verifies budget headroom against
 the reserved QA tokens (`qa_reserve_ratio`), and appends `task.created` events.
 
-### 4. Pull-Based Dispatch Loop (Coordinator — Drum-Buffer-Rope)
-Check status and pull ready tasks strictly one slot at a time (`active_wip < wip_max`
-and `ρ < rho_max`):
+### 4. Pull-Based Dispatch Loop (Coordinator — Adaptive Two-Lane DBR)
+TOA uses **Two-Lane Adaptive WIP** so independent specialists are never needlessly bottlenecked:
+- **Independent lane** (`lane: "independent"` or auto-selected when a task has no `depends_on` and no `shared_resources`): scales wide up to `independent_wip_max` (default `12`) specialized workers in parallel.
+- **Shared / Drum lane** (`lane: "shared"` or tasks with `depends_on` / `shared_resources`): stays tightly capped at `shared_wip_max` (default `3`, `rho_max: 0.80`) with collision locks so two workers never modify the same resource at once.
+- **QA buffer backpressure**: pauses new dispatches only when `awaiting_verification` reaches `qa_buffer_max` (default `6`).
+
 ```bash
 python3 scripts/toa.py dispatch --run-id <correlation_id>
 ```
 Invoke a scoped `toa-worker` subagent with **only** the returned
 `worker_brief` (`task_id`, `description`, `constraints`, `input_refs`,
-`evidence_refs`, optional `patch_directives`, and `allowed_tools`).
+`evidence_refs`, optional `patch_directives`, `lane`, and `allowed_tools`).
 
 ### 5. Save Artifact & Complete Worker
 ```bash
@@ -135,10 +138,24 @@ python3 scripts/toa.py finalize --run-id <correlation_id>
 Refuses sign-off unless **all** tasks are `PASS` in the verified buffer. When
 accepted, writes the delivery summary and stores the result in Tier 1 cache.
 
+## When to Use TOA vs. `/swarm`
+
+| Need | Best Fit | Why |
+| --- | --- | --- |
+| Strict token budget & protected QA reserve | **TOA** | Enforces one hard cap + 15% QA reserve across all roles |
+| Guaranteed 4-gate QA & secret-leak blocking | **TOA** | Verifier + redacting scanner run before delivery |
+| Repeat requests at zero AI cost | **TOA** | Tier 1 exact cache returns verified output in 0 LLM calls |
+| Surgical rework on failures & error recovery | **TOA** | Re-runs only failing subtask; circuit breaker + DLQ traces |
+| Parallel specialized subtasks (no shared edits) | **TOA** | Independent lane runs up to 12 specialists in parallel with compact handoffs |
+| Up to 20 agents openly collaborating on a board | **`/swarm`** | Shared public message board with `@mention` briefs & helper spawning |
+| Simultaneous code edits on isolated git branches | **`/swarm`** | Built-in `share` / `branch` workspace clones |
+| Live mid-run model switching on quota exhaustion | **`/swarm`** | Preserves worker history while switching models on the fly |
+
 ## Verification & Diagnostics
 
 - Inspect run health, OR metrics (`L = λW`, `ρ`, `ρ/(1-ρ)`, Kingman `E[Wq]`),
-  budget ledger, overhead %, QA reserve, circuit breakers, and DLQ:
+  per-lane WIP (`independent`, `shared`, `qa_buffer`), budget ledger, overhead %,
+  QA reserve, circuit breakers, and DLQ:
   ```bash
   python3 scripts/toa.py status --run-id <correlation_id>
   ```
