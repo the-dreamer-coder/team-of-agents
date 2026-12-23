@@ -37,7 +37,7 @@ Bind TOA roles to native Antigravity subagents using `define_subagent` /
 | **Planner** | `define_subagent(name="toa-planner", enable_write_tools=false)` | Read/research only; outputs `plan.schema.json` |
 | **Coordinator** | Primary agent running `scripts/toa.py` | Orchestrates state, WIP gate, buffer, retries & DLQ |
 | **Worker** | Scoped `define_subagent(name="toa-worker-<task>", enable_write_tools=<needed>)` | Minimal subtask inputs + allowed tools only |
-| **Verifier** | `define_subagent(name="toa-verifier", enable_write_tools=false)` | Read-only QA; outputs `verifier.schema.json` |
+| **Verifier** | **1 reused** `define_subagent(name="toa-verifier", enable_write_tools=false)` | Read-only QA; reuse its `conversationId` via `send_message` across the whole run |
 
 For non-Antigravity hosts, ignore the table above and follow
 [`references/protocol.md`](./references/protocol.md) directly with any agent runner.
@@ -45,7 +45,10 @@ For non-Antigravity hosts, ignore the table above and follow
 ## Closed-Loop Execution Runbook
 
 Always run commands relative to the skill directory (or pass the path to
-`scripts/toa.py`). All CLI commands emit JSON to stdout.
+`scripts/toa.py`). All CLI commands emit **compact single-line token-diet JSON**
+by default so orchestration bookkeeping stays tiny; pass `--verbose` only when
+you need full pretty-printed telemetry (`lanes`, `queue`, `budget`, Kingman
+stats), or run `status` for the full diagnostic report.
 
 ### 1. Initialize Run (Decider)
 ```bash
@@ -55,15 +58,15 @@ python3 scripts/toa.py init \
   --budget 20000 \
   --deadline-ms 300000
 ```
-Record the returned `correlation_id` and `run_dir`.
+Record the returned `run_id`.
 
 ### 2. Tier 1 Cache Check & Admission Routing (Decider)
 ```bash
-python3 scripts/toa.py route --run-id <correlation_id> --complexity auto
+python3 scripts/toa.py route --run-id <correlation_id> --complexity auto --tasks <est_subtasks>
 ```
-- If `tier == "TIER_1_CACHE"`: return `cached_output_ref` immediately (**0 LLM calls**).
-- If `tier == "TIER_2_SIMPLE"`: register a 1-task plan and skip straight to Coordinator dispatch.
-- If `tier == "TIER_3_COMPLEX"`: invoke `toa-planner` with only the goal, constraints, budget, and deadline to produce a DAG conforming to [`plan.schema.json`](./references/schemas/plan.schema.json).
+- If `tier == "TIER_1_CACHE"`: return `result` immediately (**0 LLM calls**).
+- If `tier == "TIER_2_SIMPLE"` (**auto-selected for small 1–4 task runs**): **skip `toa-planner`**, write the lean plan directly as Coordinator, and go straight to dispatch.
+- If `tier == "TIER_3_COMPLEX"` (5+ tasks, high budget, or complex dependencies): invoke `toa-planner` with only the goal, constraints, budget, and deadline to produce a DAG conforming to [`plan.schema.json`](./references/schemas/plan.schema.json).
 
 ### 3. Register Plan (Coordinator)
 ```bash
@@ -81,14 +84,12 @@ TOA uses **Two-Lane Adaptive WIP** so independent specialists are never needless
 ```bash
 python3 scripts/toa.py dispatch --run-id <correlation_id>
 ```
-Invoke a scoped `toa-worker` subagent with **only** the returned
-`worker_brief` (`task_id`, `description`, `constraints`, `input_refs`,
-`evidence_refs`, optional `patch_directives`, `lane`, and `allowed_tools`).
+Invoke a scoped `toa-worker` subagent with **only** the returned `brief`.
 
 ### 5. Submit Artifact, Complete Worker & Secret Scan (Single Shot)
 Use `submit-worker` to store the `blob://` artifact, record token usage, run
-the automated sensitive-data scan, and emit the compact `verifier_handoff` in
-**one** command:
+the automated sensitive-data scan, and emit the compact `handoff` in **one**
+command:
 ```bash
 python3 scripts/toa.py submit-worker \
   --run-id <correlation_id> \
@@ -100,9 +101,14 @@ python3 scripts/toa.py submit-worker \
 *(Individual `artifact-put`, `complete-worker`, and `scan-secrets` commands
 remain available when you need them separately.)*
 
-### 6. Run Verifier (Four-Gate QA)
-Invoke `toa-verifier` with the compact `verifier_handoff` + `secret_scan`
-summary from `submit-worker`, then submit its JSON verdict (`verifier.schema.json`):
+### 6. Run Verifier (Four-Gate QA — Reuse 1 Instance!)
+- Spawn **`toa-verifier` once per run** via `invoke_subagent` and save its
+  `conversationId`.
+- For later waves, revisions, or follow-up tasks, **reuse that same verifier**
+  with `send_message` (and batch ready artifacts from the same wave together)
+  instead of spinning up new subagents.
+- Send only the compact `handoff` + `clean` / `findings` summary from
+  `submit-worker`, then submit its JSON verdict (`verifier.schema.json`):
 ```bash
 python3 scripts/toa.py verify \
   --run-id <correlation_id> \
@@ -151,9 +157,10 @@ accepted, writes the delivery summary and stores the result in Tier 1 cache.
 
 - Inspect run health, OR metrics (`L = λW`, `ρ`, `ρ/(1-ρ)`, Kingman `E[Wq]`),
   per-lane WIP (`independent`, `shared`, `qa_buffer`), budget ledger, overhead %,
-  QA reserve, circuit breakers, and DLQ:
+  QA reserve, circuit breakers, and DLQ (add global `--verbose` before the
+  subcommand for pretty-printed JSON on any command):
   ```bash
-  python3 scripts/toa.py status --run-id <correlation_id>
+  python3 scripts/toa.py --verbose status --run-id <correlation_id>
   ```
 - Validate any JSON artifact against a TOA schema:
   ```bash

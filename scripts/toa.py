@@ -43,8 +43,165 @@ def _read_json_arg(path_str: str) -> Any:
         return json.load(fh)
 
 
-def _print_json(data: Any) -> None:
-    print(json.dumps(data, indent=2, sort_keys=True))
+def _print_json(data: Any, *, verbose: bool = False) -> None:
+    if verbose:
+        print(json.dumps(data, indent=2, sort_keys=True))
+    else:
+        print(json.dumps(data, sort_keys=True, separators=(",", ":")))
+
+
+def _compact_brief(brief: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "task_id": brief["task_id"],
+        "description": brief["description"],
+        "lane": brief.get("lane", "shared"),
+    }
+    for key in (
+        "constraints",
+        "allowed_tools",
+        "input_refs",
+        "evidence_refs",
+        "patch_directives",
+        "shared_resources",
+    ):
+        val = brief.get(key)
+        if val:
+            out[key] = val
+    if int(brief.get("attempt", 1)) > 1:
+        out["attempt"] = brief["attempt"]
+    return out
+
+
+def _compact_handoff(handoff: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "task_id": handoff["task_id"],
+        "ref": handoff["candidate_output_ref"],
+    }
+    if handoff.get("constraints"):
+        out["constraints"] = handoff["constraints"]
+    if handoff.get("evidence_refs"):
+        out["evidence_refs"] = handoff["evidence_refs"]
+    return out
+
+
+def _compact_result(cmd: str, data: dict[str, Any]) -> dict[str, Any]:
+    """Strip verbose telemetry from operational CLI output to minimize context tokens."""
+    if cmd == "init":
+        return {
+            "run_id": data["correlation_id"],
+            "status": data["status"],
+            "budget": data["budget"]["total_budget"],
+            "qa_reserve": data["budget"]["qa_reserve_target"],
+        }
+    if cmd == "route":
+        tier = data["tier"]
+        if tier == "TIER_1_CACHE":
+            return {
+                "tier": tier,
+                "next": data["next_role"],
+                "llm_calls": 0,
+                "result": data["cached_result"],
+            }
+        if tier == "REJECTED_ADMISSION":
+            return {
+                "tier": tier,
+                "admitted": False,
+                "reasons": data["reasons"],
+            }
+        return {
+            "tier": tier,
+            "next": data["next_role"],
+            "admitted": data["admitted"],
+        }
+    if cmd == "plan":
+        return {
+            "plan_id": data["plan_id"],
+            "tasks": data["task_count"],
+            "est_tok": data["estimated_worker_tokens"],
+            "rem_exec": data["budget"]["remaining_execution_budget"],
+        }
+    if cmd == "dispatch":
+        if not data["dispatched"]:
+            out: dict[str, Any] = {"ok": False, "reason": data["reason"]}
+            if data.get("task_id"):
+                out["task"] = data["task_id"]
+            return out
+        lane = data["lane"]
+        lane_stats = data["lanes"][lane]
+        out = {
+            "ok": True,
+            "task": data["task_id"],
+            "agent": data["agent_id"],
+            "lane": lane,
+            "wip": f"{lane_stats['active_wip'] + 1}/{lane_stats['wip_max']}",
+            "brief": _compact_brief(data["worker_brief"]),
+        }
+        if data.get("warnings"):
+            out["warnings"] = data["warnings"]
+        return out
+    if cmd == "artifact-put":
+        return {
+            "uri": data["uri"],
+            "bytes": data["size_bytes"],
+            "sha256": data["sha256"][:12],
+        }
+    if cmd == "complete-worker":
+        return {
+            "task": data["task_id"],
+            "status": data["status"],
+            "handoff": _compact_handoff(data["verifier_handoff"]),
+        }
+    if cmd == "submit-worker":
+        scan = data["secret_scan"]
+        out = {
+            "task": data["task_id"],
+            "status": data["status"],
+            "clean": scan["clean"],
+            "handoff": _compact_handoff(data["verifier_handoff"]),
+            "worker_tok": data["budget"]["spend_by_role"].get("worker", 0),
+        }
+        if not scan["clean"]:
+            out["findings"] = scan["findings"]
+        return out
+    if cmd == "verify":
+        out = {
+            "task": data["task_id"],
+            "verdict": data["verdict"],
+            "status": data["task_status"],
+            "all_verified": data["all_verified"],
+        }
+        scan = data.get("secret_scan")
+        if scan and not scan["clean"]:
+            out["secret_clean"] = False
+        if data.get("dlq_entry"):
+            out["dlq"] = data["dlq_entry"]["dlq_id"]
+        return out
+    if cmd == "fail":
+        out = {
+            "task": data["task_id"],
+            "action": data["action"],
+            "status": data["task_status"],
+            "delay_ms": data["retry_delay_ms"],
+        }
+        if data.get("circuit_breaker_tripped"):
+            out["breaker_tripped"] = True
+        if data.get("dlq_entry"):
+            out["dlq"] = data["dlq_entry"]["dlq_id"]
+        return out
+    if cmd == "finalize":
+        return {
+            "status": data["status"],
+            "artifacts": data["delivery"]["artifacts"],
+            "spent": data["budget"]["total_spent"],
+            "overhead_pct": round(data["budget"]["overhead_ratio"] * 100, 2),
+        }
+    if cmd == "heartbeat":
+        return {
+            "ok": True,
+            "event": data["event_type"],
+            "agent": data["actor"],
+        }
+    return data
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -56,6 +213,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--state-dir",
         default=".toa",
         help="Root directory for runs, cache, artifacts, logs, and DLQ (default: .toa)",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Emit full pretty-printed telemetry JSON instead of compact token-diet output",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -74,6 +236,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--complexity", choices=["auto", "simple", "complex"], default="auto"
     )
     p_route.add_argument("--estimated-tokens", type=int, default=1000)
+    p_route.add_argument("--tasks", type=int, default=None, help="Estimated subtask count for auto-tier routing")
     p_route.add_argument("--decider-tokens", type=int, default=0)
 
     p_plan = sub.add_parser("plan", help="Validate and register a Planner DAG JSON")
@@ -179,9 +342,13 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         cmd = args.command
+        verbose = bool(args.verbose)
+        emit = lambda payload: _print_json(  # noqa: E731
+            payload if verbose else _compact_result(cmd, payload), verbose=verbose
+        )
         if cmd == "init":
             overrides = _read_json_arg(args.policy_file) if args.policy_file else None
-            _print_json(
+            emit(
                 init_run(
                     state_root,
                     goal=args.goal,
@@ -194,17 +361,18 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         elif cmd == "route":
-            _print_json(
+            emit(
                 route_run(
                     state_root,
                     args.run_id,
                     complexity=args.complexity,
                     estimated_tokens=args.estimated_tokens,
+                    task_count=args.tasks,
                     decider_tokens=args.decider_tokens,
                 )
             )
         elif cmd == "plan":
-            _print_json(
+            emit(
                 register_plan(
                     state_root,
                     args.run_id,
@@ -214,7 +382,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         elif cmd == "dispatch":
-            _print_json(
+            emit(
                 dispatch_next(
                     state_root,
                     args.run_id,
@@ -227,13 +395,13 @@ def main(argv: list[str] | None = None) -> int:
         elif cmd == "artifact-put":
             store = RunStore(state_root, args.run_id)
             data = Path(args.file).read_bytes()
-            _print_json(store.artifacts.put_bytes(args.uri, data))
+            emit(store.artifacts.put_bytes(args.uri, data))
         elif cmd == "artifact-get":
             store = RunStore(state_root, args.run_id)
             text = store.artifacts.get_text(args.uri, verify_integrity=True)
-            _print_json({"uri": args.uri, "content": text})
+            _print_json({"uri": args.uri, "content": text}, verbose=verbose)
         elif cmd == "complete-worker":
-            _print_json(
+            emit(
                 complete_worker(
                     state_root,
                     args.run_id,
@@ -245,7 +413,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         elif cmd == "submit-worker":
-            _print_json(
+            emit(
                 submit_worker(
                     state_root,
                     args.run_id,
@@ -258,7 +426,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         elif cmd == "verify":
-            _print_json(
+            emit(
                 apply_verdict(
                     state_root,
                     args.run_id,
@@ -270,7 +438,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         elif cmd == "fail":
-            _print_json(
+            emit(
                 record_failure(
                     state_root,
                     args.run_id,
@@ -281,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         elif cmd == "finalize":
-            _print_json(
+            emit(
                 finalize_run(
                     state_root,
                     args.run_id,
@@ -298,16 +466,23 @@ def main(argv: list[str] | None = None) -> int:
                     ca=args.ca,
                     cs=args.cs,
                     mean_service_time_ms=args.service_ms,
-                )
+                ),
+                verbose=verbose,
             )
         elif cmd == "dlq":
             store = RunStore(state_root, args.run_id)
-            _print_json({"correlation_id": args.run_id, "entries": read_jsonl(store.dlq_path)})
+            _print_json(
+                {"correlation_id": args.run_id, "entries": read_jsonl(store.dlq_path)},
+                verbose=verbose,
+            )
         elif cmd == "heartbeat":
-            _print_json(log_heartbeat(state_root, args.run_id, args.agent, args.note))
+            emit(log_heartbeat(state_root, args.run_id, args.agent, args.note))
         elif cmd == "validate":
             errors = validate_instance(args.schema, _read_json_arg(args.file))
-            _print_json({"schema": args.schema, "valid": len(errors) == 0, "errors": errors})
+            _print_json(
+                {"schema": args.schema, "valid": len(errors) == 0, "errors": errors},
+                verbose=verbose,
+            )
             return 0 if not errors else 2
         elif cmd == "scan-secrets":
             if args.uri and args.run_id:
@@ -317,11 +492,11 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 parser.error("scan-secrets requires either --file or (--run-id and --uri)")
             report = scan_text(text)
-            _print_json(report)
+            _print_json(report, verbose=verbose)
             return 0 if report["clean"] else 2
         elif cmd == "cache-get":
             hit = Tier1Cache(state_root).get(args.goal, args.constraints, args.input_refs)
-            _print_json({"hit": hit is not None, "entry": hit})
+            _print_json({"hit": hit is not None, "entry": hit}, verbose=verbose)
         return 0
     except SchemaValidationError as exc:
         print(

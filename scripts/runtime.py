@@ -239,6 +239,7 @@ def route_run(
     *,
     complexity: str = "auto",
     estimated_tokens: int = 1000,
+    task_count: int | None = None,
     decider_tokens: int = 0,
     current_time_ms: int | None = None,
 ) -> dict[str, Any]:
@@ -317,11 +318,14 @@ def route_run(
         tier = "TIER_3_COMPLEX"
         next_role = "planner"
     else:
-        # Auto heuristic: simple if concise goal, few constraints, low est tokens
+        # Auto heuristic: skip Planner on small 1-4 task runs to save startup overhead
+        max_t2_tasks = int(policy.get("tier2_max_subtasks", 4))
+        max_t2_tokens = int(policy.get("tier2_max_estimated_tokens", 6000))
         is_simple = (
-            estimated_tokens <= int(policy.get("tier2_max_estimated_tokens", 4000))
-            and len(state["constraints"]) <= 3
-            and len(state["goal"].split()) <= 40
+            estimated_tokens <= max_t2_tokens
+            and (task_count is None or task_count <= max_t2_tasks)
+            and len(state["constraints"]) <= 4
+            and len(state["goal"].split()) <= 50
         )
         tier = "TIER_2_SIMPLE" if is_simple else "TIER_3_COMPLEX"
         next_role = "coordinator" if is_simple else "planner"

@@ -21,6 +21,6 @@
   "default_ca": 1.0,
   "default_cs": 1.0,
   "default_mean_service_time_ms": 5000,
-  "tier2_max_subtasks": 1,
-  "tier2_max_estimated_tokens": 4000
+  "tier2_max_subtasks": 4,
+  "tier2_max_estimated_tokens": 6000
 }

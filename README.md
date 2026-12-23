@@ -46,6 +46,7 @@ flowchart LR
 - **Shared Budget Ledger**: One hard cap across all five roles, a protected QA reserve (`15%` default for Verifier + Decider), and orchestrator overhead throttling above `15%`.
 - **Canonical Envelopes & JSON Schemas**: Draft 2020-12 schemas in [`references/schemas/`](./references/schemas/) validated locally by [`scripts/schemas.py`](./scripts/schemas.py).
 - **Path-Safe Artifacts & Secret Scan**: `blob://` references resolve strictly inside each run's `artifacts/` folder with SHA-256 integrity checks, plus an automated regex secret scanner for Verifier Gate (c).
+- **Token-Diet CLI Output**: Operational commands print tiny single-line JSON confirmations by default (full validated envelopes stay persisted on disk in `messages.jsonl`), keeping manager-AI bookkeeping overhead minimal. Pass `--verbose` (or run `status`) whenever you want full telemetry.
 - **Fault Tolerance**: Exponential backoff with jitter, per-agent circuit breaker, optimistic version locking (`expected_version`), append-only lifecycle events (`events.jsonl`), and Dead-Letter Queue (`dlq.jsonl`) with full causation traces.
 
 ## When to Use TOA vs. Open-Board Swarms (e.g., `/swarm`)
@@ -69,17 +70,17 @@ Requirements: Python 3.10+ (nothing else to install).
 # 1. Run the automated test suite
 python3 -m unittest discover -s tests -v
 
-# 2. Start a new run
+# 2. Start a new run (compact JSON output by default)
 python3 scripts/toa.py init \
   --goal "Summarize quarterly metrics with citations" \
   --constraints "cite sources" "under 300 words" \
   --budget 20000
 
-# 3. Route (Tier 1 cache check -> Tier 2 simple or Tier 3 complex)
-python3 scripts/toa.py route --run-id <correlation_id>
+# 3. Route (Tier 1 cache -> Tier 2 for small 1-4 task runs, Tier 3 for complex)
+python3 scripts/toa.py route --run-id <correlation_id> --tasks 3
 
 # 4. Inspect live OR metrics, per-lane WIP, budget ledger, verified buffer & DLQ
-python3 scripts/toa.py status --run-id <correlation_id>
+python3 scripts/toa.py --verbose status --run-id <correlation_id>
 
 # 5. Validate any JSON payload against TOA schemas
 python3 scripts/toa.py validate --schema envelope --file path/to/msg.json
@@ -90,10 +91,12 @@ python3 scripts/toa.py scan-secrets --file path/to/output.md
 
 ## CLI Commands
 
+Global flags: `--state-dir <path>` (default `.toa`), `--verbose` (full pretty-printed telemetry instead of compact token-diet output).
+
 | Command | Purpose |
 | --- | --- |
 | `init` | Create a new run with goal, constraints, budget, deadline, and optional policy overrides |
-| `route` | Decider Tier 1 cache check and Tier 2 / Tier 3 admission routing |
+| `route` | Decider Tier 1 cache check and Tier 2 (`--tasks` 1–4 skips Planner) / Tier 3 routing |
 | `plan` | Validate and register a Planner DAG (`plan.schema.json`, cycle check, QA reserve check) |
 | `dispatch` | Coordinator two-lane DBR pull-gate: assign the next ready subtask (with lock-until-PASS collision locks) |
 | `submit-worker` | **Fast single-shot:** store `blob://` artifact, complete Worker, run secret scan, and emit Verifier handoff |
@@ -123,7 +126,7 @@ team-of-agents/
 │   ├── roles.md              # Role boundaries & prompt contracts (all 5 roles)
 │   └── schemas/              # JSON Schema Draft 2020-12 definitions
 ├── scripts/
-│   ├── toa.py                # CLI entry point
+│   ├── toa.py                # CLI entry point (compact token-diet default)
 │   ├── runtime.py            # Closed-loop orchestration engine
 │   ├── or_engine.py          # Little's Law, Kingman G/G/1, two-lane DBR & budget ledger
 │   ├── storage.py            # Atomic JSON/JSONL, locks, blob:// store & Tier 1 cache
@@ -146,6 +149,7 @@ All defaults live in [`references/defaults.json`](./references/defaults.json) an
 - `shared_wip_max` / `wip_max`: `3` (shared Drum lane)
 - `qa_buffer_max`: `6` (max outputs waiting for Verifier before pausing dispatches)
 - `rho_max`: `0.80` (applies to the shared Drum lane)
+- `tier2_max_subtasks`: `4`, `tier2_max_estimated_tokens`: `6000` (skip Planner on small runs)
 - `overhead_max_ratio`: `0.15` (15%)
 - `qa_reserve_ratio`: `0.15` (15%)
 - `max_retries`: `2`, `max_revisions`: `2`

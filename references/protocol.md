@@ -120,12 +120,14 @@ Verdicts:
 ## 7. End-to-End Execution Flow
 
 1. User submits Goal → **Decider** checks Tier 1 cache.
-2. If miss → **Decider** checks WIP cap (`L = λW`) and budget, routing to **Coordinator** (Tier 2 simple) or **Planner** (Tier 3 complex).
-3. **Planner** outputs a validated dependency DAG and shared token budget → sends to **Coordinator**.
-4. **Coordinator** pulls ready subtasks and dispatches to scoped **Workers** (Drum-Buffer-Rope).
-5. **Worker** completes subtask, stores output via `blob://...`, and returns reference + token usage.
-6. **Coordinator** sends compact handoff to **Verifier**.
+2. If miss → **Decider** checks WIP cap (`L = λW`) and budget, routing to **Coordinator** (Tier 2 simple: small 1–4 task runs skip Planner) or **Planner** (Tier 3 complex: 5+ tasks or high coupling).
+3. **Planner** (Tier 3 only) outputs a validated dependency DAG and shared token budget → sends to **Coordinator**.
+4. **Coordinator** pulls ready subtasks and dispatches to scoped **Workers** (Adaptive Two-Lane DBR).
+5. **Worker** completes subtask, stores output via `blob://...`, and submits reference + token usage (`submit-worker`).
+6. **Coordinator** sends compact handoff to **one reused Verifier session** (batching ready outputs per wave where possible).
 7. **Verifier** runs Four-Gate Validation:
    - `PASS` → store in verified buffer; once all subtasks pass, **Decider** finalizes delivery and updates Tier 1 cache.
    - `REVISE` → re-run **only** the failing Worker with `patch_directives` (up to `max_revisions`).
    - `ESCALATE` → **Decider** resolves conflict, replans, or reports failure clearly with DLQ trace.
+
+> **Token-Diet CLI Rule**: Full canonical envelopes are always persisted on disk (`messages.jsonl`, `events.jsonl`) for auditability, while operational CLI stdout emits minimal single-line JSON by default (`--verbose` restores full pretty-printed telemetry; `status` shows full OR/budget diagnostics).

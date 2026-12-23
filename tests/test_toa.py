@@ -838,11 +838,163 @@ class TestTwoLaneAdaptiveWIP(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
+            # Default output is single-line compact token-diet JSON
+            self.assertEqual(len(proc.stdout.strip().splitlines()), 1)
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["status"], "awaiting_verification")
-            self.assertTrue(payload["secret_scan"]["clean"])
-            self.assertEqual(payload["verifier_handoff"]["candidate_output_ref"], "blob://outputs/t1.md")
-            self.assertEqual(payload["budget"]["spend_by_role"]["worker"], 123)
+            self.assertTrue(payload["clean"])
+            self.assertEqual(payload["handoff"]["ref"], "blob://outputs/t1.md")
+            self.assertEqual(payload["worker_tok"], 123)
+
+            # --verbose restores full pretty-printed telemetry
+            init_run(state_dir, goal="cli verbose", budget=10000, correlation_id="run_sw_v")
+            route_run(state_dir, "run_sw_v", complexity="simple")
+            register_plan(
+                state_dir,
+                "run_sw_v",
+                {
+                    "plan_id": "p_sw_v",
+                    "goal": "cli verbose",
+                    "token_budget": 8000,
+                    "deadline_ms": 60000,
+                    "tasks": [
+                        {
+                            "task_id": "t1",
+                            "description": "write output",
+                            "depends_on": [],
+                            "constraints": ["clean"],
+                            "allowed_tools": [],
+                            "estimated_tokens": 500,
+                        }
+                    ],
+                },
+            )
+            dispatch_next(state_dir, "run_sw_v")
+            vproc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "toa.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "--verbose",
+                    "submit-worker",
+                    "--run-id",
+                    "run_sw_v",
+                    "--task-id",
+                    "t1",
+                    "--uri",
+                    "blob://outputs/t1.md",
+                    "--file",
+                    str(out_file),
+                    "--tokens",
+                    "123",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(vproc.returncode, 0, vproc.stderr)
+            self.assertGreater(len(vproc.stdout.strip().splitlines()), 1)
+            vpayload = json.loads(vproc.stdout)
+            self.assertEqual(vpayload["verifier_handoff"]["candidate_output_ref"], "blob://outputs/t1.md")
+            self.assertEqual(vpayload["budget"]["spend_by_role"]["worker"], 123)
+            self.assertLess(len(proc.stdout), len(vproc.stdout))
+
+    def test_token_diet_auto_tier2_and_cli_savings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1-4 tasks auto-routes to TIER_2_SIMPLE (skipping Planner)
+            init_run(root, goal="small 4-task run", budget=12000, correlation_id="run_t2_4")
+            r4 = route_run(root, "run_t2_4", complexity="auto", task_count=4, estimated_tokens=4000)
+            self.assertEqual(r4["tier"], "TIER_2_SIMPLE")
+            self.assertEqual(r4["next_role"], "coordinator")
+
+            # 5 tasks auto-routes to TIER_3_COMPLEX (invoking Planner)
+            init_run(root, goal="larger 5-task run", budget=12000, correlation_id="run_t3_5")
+            r5 = route_run(root, "run_t3_5", complexity="auto", task_count=5, estimated_tokens=4000)
+            self.assertEqual(r5["tier"], "TIER_3_COMPLEX")
+            self.assertEqual(r5["next_role"], "planner")
+
+            # Compare compact CLI stdout vs --verbose across a full 5-task run
+            plan_path = root / "plan.json"
+            out_file = root / "out.py"
+            ver_file = root / "ver.json"
+            out_file.write_text("x = 1\n", encoding="utf-8")
+            ver_file.write_text(
+                json.dumps({"verdict": "PASS", "score": 1.0, "failed_checks": [], "patch_directives": []}),
+                encoding="utf-8",
+            )
+            plan_path.write_text(
+                json.dumps(
+                    {
+                        "plan_id": "p_diet",
+                        "goal": "build helpers",
+                        "token_budget": 15000,
+                        "deadline_ms": 120000,
+                        "tasks": [
+                            {
+                                "task_id": f"t{i}",
+                                "description": f"task {i}",
+                                "depends_on": [],
+                                "constraints": ["clean"],
+                                "allowed_tools": ["write_to_file"],
+                                "estimated_tokens": 800,
+                                "lane": "independent",
+                            }
+                            for i in range(1, 5)
+                        ]
+                        + [
+                            {
+                                "task_id": "t5",
+                                "description": "register all",
+                                "depends_on": ["t1", "t2", "t3", "t4"],
+                                "constraints": ["preserve all"],
+                                "allowed_tools": ["replace_file_content"],
+                                "shared_resources": ["registry.py"],
+                                "estimated_tokens": 800,
+                                "lane": "shared",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            def run_lifecycle(verbose: bool) -> int:
+                sdir = root / ("verbose" if verbose else "compact")
+                rid = "run_v" if verbose else "run_c"
+                base = [sys.executable, str(REPO_ROOT / "scripts" / "toa.py"), "--state-dir", str(sdir)]
+                if verbose:
+                    base.append("--verbose")
+                total_chars = 0
+                cmds = [
+                    ["init", "--run-id", rid, "--goal", "build helpers", "--budget", "20000"],
+                    ["route", "--run-id", rid, "--complexity", "auto", "--tasks", "5"],
+                    ["plan", "--run-id", rid, "--file", str(plan_path)],
+                ]
+                for c in cmds:
+                    p = subprocess.run(base + c, capture_output=True, text=True, check=True)
+                    total_chars += len(p.stdout)
+                for tid in ("t1", "t2", "t3", "t4", "t5"):
+                    for c in (
+                        ["dispatch", "--run-id", rid],
+                        ["submit-worker", "--run-id", rid, "--task-id", tid, "--uri", f"blob://outputs/{tid}.py", "--file", str(out_file), "--tokens", "400"],
+                        ["verify", "--run-id", rid, "--task-id", tid, "--file", str(ver_file), "--tokens", "100"],
+                    ):
+                        p = subprocess.run(base + c, capture_output=True, text=True, check=True)
+                        total_chars += len(p.stdout)
+                p = subprocess.run(base + ["finalize", "--run-id", rid], capture_output=True, text=True, check=True)
+                total_chars += len(p.stdout)
+                return total_chars
+
+            compact_chars = run_lifecycle(verbose=False)
+            verbose_chars = run_lifecycle(verbose=True)
+            reduction = 1.0 - (compact_chars / verbose_chars)
+            self.assertGreaterEqual(
+                reduction,
+                0.70,
+                f"Expected >=70% compact CLI savings, got {reduction:.1%} ({compact_chars} vs {verbose_chars})",
+            )
 
 
 if __name__ == "__main__":
