@@ -157,6 +157,10 @@ All defaults live in [`references/defaults.json`](./references/defaults.json) an
 - `circuit_breaker_threshold`: `3` consecutive faults, cooldown `30000` ms
 - `default_ttl_ms`: `30000` ms, `cache_ttl_ms`: `86400000` ms (24 hours)
 
+## Author
+
+Created and maintained by [@the-dreamer-coder](https://github.com/the-dreamer-coder).
+
 ## License
 
 [MIT](./LICENSE)
