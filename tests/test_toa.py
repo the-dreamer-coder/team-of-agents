@@ -1,0 +1,542 @@
+"""Unit and end-to-end tests for Team of Agents (TOA)."""
+
+from __future__ import annotations
+
+import json
+import math
+import random
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from scripts.fault_tolerance import (
+    compute_backoff_ms,
+    decide_failure_action,
+    is_agent_available,
+    record_agent_failure,
+    record_agent_success,
+)
+from scripts.hygiene import scan_text
+from scripts.or_engine import (
+    compute_budget_summary,
+    evaluate_admission,
+    kingman_wait_time,
+    littles_law_wip,
+    utilization_factor,
+)
+from scripts.runtime import (
+    apply_verdict,
+    complete_worker,
+    dispatch_next,
+    finalize_run,
+    get_status,
+    init_run,
+    load_defaults,
+    log_heartbeat,
+    record_failure,
+    register_plan,
+    route_run,
+)
+from scripts.schemas import SCHEMA_FILES, load_schema, validate_instance
+from scripts.storage import (
+    ArtifactIntegrityError,
+    RunStore,
+    Tier1Cache,
+    UnsafeArtifactURIError,
+    VersionConflictError,
+    canonical_cache_key,
+    read_jsonl,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class TestSchemas(unittest.TestCase):
+    def test_all_schema_files_load(self) -> None:
+        for name in SCHEMA_FILES:
+            schema = load_schema(name)
+            self.assertEqual(
+                schema["$schema"], "https://json-schema.org/draft/2020-12/schema"
+            )
+
+    def test_envelope_validation_pass_and_fail(self) -> None:
+        valid = {
+            "protocol_version": "1.0",
+            "message_id": "msg_001",
+            "correlation_id": "run_abc123",
+            "causation_id": "msg_000",
+            "sender": "coordinator",
+            "recipient": "verifier",
+            "type": "command",
+            "timestamp": "2026-12-23T12:00:00Z",
+            "ttl_ms": 30000,
+            "idempotency_key": "task_1_attempt_1",
+            "expected_version": 1,
+            "payload": {"task_id": "task_1"},
+        }
+        self.assertEqual(validate_instance("envelope", valid), [])
+
+        # Bool must not pass as integer; unknown fields must fail.
+        bad = dict(valid, ttl_ms=True, extra="nope")
+        errors = validate_instance("envelope", bad)
+        self.assertTrue(any("ttl_ms" in e for e in errors))
+        self.assertTrue(any("extra" in e for e in errors))
+
+    def test_verifier_and_error_frame_schemas(self) -> None:
+        verdict = {
+            "verdict": "REVISE",
+            "score": 0.72,
+            "failed_checks": ["grounding_evidence"],
+            "patch_directives": ["Line 4: cite ref_02"],
+            "gates": {
+                "requirement_coverage": True,
+                "grounding_evidence": False,
+                "quality_safety": True,
+                "token_efficiency": True,
+            },
+        }
+        self.assertEqual(validate_instance("verifier", verdict), [])
+        self.assertTrue(
+            validate_instance(
+                "verifier", dict(verdict, score=1.5, verdict="MAYBE")
+            )
+        )
+
+        err = {
+            "code": "TIMEOUT",
+            "severity": "medium",
+            "retryable": True,
+            "retry_after_ms": 2000,
+            "remediation": "retry",
+        }
+        self.assertEqual(validate_instance("error_frame", err), [])
+        self.assertTrue(
+            validate_instance("error_frame", dict(err, code="UNKNOWN_CODE"))
+        )
+
+
+class TestOREngine(unittest.TestCase):
+    def test_littles_law_and_kingman(self) -> None:
+        self.assertAlmostEqual(littles_law_wip(0.5, 4.0), 2.0)
+        self.assertAlmostEqual(utilization_factor(0.5), 1.0)
+        self.assertAlmostEqual(utilization_factor(0.8), 4.0)
+        self.assertTrue(math.isinf(utilization_factor(1.0)))
+
+        # Full Kingman: ((1^2 + 1^2)/2) * (0.5 / 0.5) * 2000 = 2000
+        self.assertAlmostEqual(kingman_wait_time(0.5, 1.0, 1.0, 2000.0), 2000.0)
+        # Higher variance doubles wait time
+        self.assertAlmostEqual(kingman_wait_time(0.5, 2.0, 0.0, 2000.0), 4000.0)
+        self.assertTrue(math.isinf(kingman_wait_time(1.0, 1.0, 1.0, 2000.0)))
+
+    def test_budget_qa_reserve_and_overhead_throttle(self) -> None:
+        policy = load_defaults()
+        budget = compute_budget_summary(
+            10000,
+            {"decider": 500, "planner": 700, "coordinator": 500, "worker": 6000},
+            policy,
+        )
+        # QA reserve = 15% of 10000 = 1500; decider already spent 500 -> 1000 reserved left
+        self.assertEqual(budget["qa_reserve_target"], 1500)
+        self.assertEqual(budget["qa_reserve_remaining"], 1000)
+        self.assertEqual(budget["remaining_total"], 2300)
+        self.assertEqual(budget["remaining_execution_budget"], 1300)
+        self.assertTrue(budget["overhead_exceeded"])
+
+        # Worker cannot dip into QA reserve
+        blocked = evaluate_admission(
+            active_wip=0,
+            total_budget=10000,
+            spend_by_role={"decider": 500, "planner": 700, "coordinator": 500, "worker": 6000},
+            estimated_tokens=1500,
+            role="worker",
+            policy=policy,
+        )
+        self.assertFalse(blocked["allowed"])
+
+        # Verifier CAN use QA reserve
+        qa_ok = evaluate_admission(
+            active_wip=0,
+            total_budget=10000,
+            spend_by_role={"decider": 500, "planner": 700, "coordinator": 500, "worker": 6000},
+            estimated_tokens=1500,
+            role="verifier",
+            policy=policy,
+            check_wip=False,
+        )
+        self.assertTrue(qa_ok["allowed"])
+
+        # Low-priority subtask deferred when orchestrator overhead > 15%
+        deferred = evaluate_admission(
+            active_wip=0,
+            total_budget=10000,
+            spend_by_role={"decider": 500, "planner": 700, "coordinator": 500, "worker": 1000},
+            estimated_tokens=500,
+            role="worker",
+            policy=policy,
+            priority="low",
+        )
+        self.assertFalse(deferred["allowed"])
+        self.assertTrue(any("Low-priority" in r for r in deferred["reasons"]))
+
+    def test_wip_and_rho_throttle(self) -> None:
+        policy = {"wip_max": 3, "rho_max": 0.65, "qa_reserve_ratio": 0.15, "overhead_max_ratio": 0.15}
+        # active_wip=2 => rho=0.6667 >= 0.65 => throttled before hitting 3/3!
+        res = evaluate_admission(
+            active_wip=2,
+            total_budget=10000,
+            spend_by_role={},
+            estimated_tokens=100,
+            role="worker",
+            policy=policy,
+        )
+        self.assertFalse(res["allowed"])
+        self.assertTrue(any("rho=" in r for r in res["reasons"]))
+
+
+class TestStorageAndHygiene(unittest.TestCase):
+    def test_blob_path_traversal_blocked_and_integrity_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore(Path(tmp), "run_safe")
+            for bad_uri in [
+                "file:///etc/passwd",
+                "blob://../secret.txt",
+                "blob://outputs/../../escape.txt",
+                "blob:///abs/path.txt",
+                "blob://win\\path.txt",
+                "blob://",
+            ]:
+                with self.assertRaises(UnsafeArtifactURIError):
+                    store.artifacts.put_text(bad_uri, "nope")
+
+            uri = "blob://outputs/t1_v1.md"
+            store.artifacts.put_text(uri, "verified content")
+            self.assertEqual(store.artifacts.get_text(uri), "verified content")
+
+            # Tamper file directly -> integrity check fails
+            raw_path = store.artifacts.artifacts_root / "outputs" / "t1_v1.md"
+            raw_path.write_text("tampered", encoding="utf-8")
+            with self.assertRaises(ArtifactIntegrityError):
+                store.artifacts.get_text(uri)
+
+    def test_tier1_cache_canonical_key_and_ttl(self) -> None:
+        k1, _ = canonical_cache_key("  Write   Summary ", ["b", "a", "a"], ["r2", "r1"])
+        k2, _ = canonical_cache_key("write summary", ["a", "b"], ["r1", "r2"])
+        self.assertEqual(k1, k2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Tier1Cache(Path(tmp))
+            cache.put(
+                "Write Summary",
+                {"answer": "ok"},
+                constraints=["a", "b"],
+                ttl_ms=1000,
+                current_time_ms=10000,
+            )
+            self.assertIsNotNone(
+                cache.get("write summary", ["b", "a"], current_time_ms=10500)
+            )
+            self.assertIsNone(
+                cache.get("write summary", ["b", "a"], current_time_ms=11000)
+            )
+
+    def test_optimistic_version_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            init_run(Path(tmp), goal="conflict check", correlation_id="run_ver")
+            store = RunStore(Path(tmp), "run_ver")
+            state = store.load_state()
+            self.assertEqual(state["version"], 1)
+            with self.assertRaises(VersionConflictError):
+                store.save_state(state, expected_version=0)
+
+    def test_secret_scanner_redacts_findings(self) -> None:
+        clean = scan_text("Revenue grew 12% in Q4 according to ref_01.")
+        self.assertTrue(clean["clean"])
+
+        fake_sk = "sk-" + "A" * 24
+        dirty = scan_text(f"token: {fake_sk}\npassword=supersecretvalue123")
+        self.assertFalse(dirty["clean"])
+        self.assertGreaterEqual(dirty["finding_count"], 2)
+        serialized = json.dumps(dirty)
+        self.assertNotIn(fake_sk, serialized)
+        self.assertNotIn("supersecretvalue123", serialized)
+
+
+class TestFaultTolerance(unittest.TestCase):
+    def test_backoff_and_circuit_breaker(self) -> None:
+        rng = random.Random(42)
+        d1 = compute_backoff_ms(1, base_ms=500, cap_ms=10000, rng=rng)
+        d2 = compute_backoff_ms(2, base_ms=500, cap_ms=10000, rng=rng)
+        self.assertGreaterEqual(d1, 250)
+        self.assertLessEqual(d1, 500)
+        self.assertGreaterEqual(d2, 500)
+        self.assertLessEqual(d2, 1000)
+
+        breakers: dict = {}
+        _, tripped = record_agent_failure(breakers, "w1", now_ms=0, threshold=3, cooldown_ms=30000)
+        self.assertFalse(tripped)
+        _, tripped = record_agent_failure(breakers, "w1", now_ms=100, threshold=3, cooldown_ms=30000)
+        self.assertFalse(tripped)
+        _, tripped = record_agent_failure(breakers, "w1", now_ms=200, threshold=3, cooldown_ms=30000)
+        self.assertTrue(tripped)
+        self.assertFalse(is_agent_available(breakers, "w1", now_ms=1000))
+        # Half-open after cooldown
+        self.assertTrue(is_agent_available(breakers, "w1", now_ms=30200))
+        record_agent_success(breakers, "w1")
+        self.assertEqual(breakers["w1"]["state"], "closed")
+
+        action = decide_failure_action(
+            {"code": "TIMEOUT", "severity": "low", "retryable": True, "retry_after_ms": 100, "remediation": "retry"},
+            attempt=3,
+            max_retries=2,
+            breaker_open=False,
+        )
+        self.assertTrue(action["send_to_dlq"])
+        self.assertEqual(action["action"], "escalate")
+
+
+class TestEndToEndClosedLoop(unittest.TestCase):
+    def test_full_pipeline_surgical_rework_cache_and_dlq(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init = init_run(
+                root,
+                goal="Draft launch brief with verified Q4 stats",
+                constraints=["cite sources", "under 200 words"],
+                input_refs=["ref_01", "ref_02"],
+                budget=12000,
+                correlation_id="run_e2e",
+            )
+            self.assertEqual(init["status"], "initialized")
+
+            routed = route_run(root, "run_e2e", complexity="complex", decider_tokens=200)
+            self.assertEqual(routed["tier"], "TIER_3_COMPLEX")
+            self.assertEqual(routed["next_role"], "planner")
+
+            # Cycle rejection check
+            bad_plan = {
+                "plan_id": "plan_bad",
+                "goal": "cycle",
+                "token_budget": 10000,
+                "deadline_ms": 60000,
+                "tasks": [
+                    {"task_id": "a", "description": "a", "depends_on": ["b"], "constraints": [], "allowed_tools": [], "estimated_tokens": 500},
+                    {"task_id": "b", "description": "b", "depends_on": ["a"], "constraints": [], "allowed_tools": [], "estimated_tokens": 500},
+                ],
+            }
+            with self.assertRaises(ValueError):
+                register_plan(root, "run_e2e", bad_plan)
+
+            plan = {
+                "plan_id": "plan_01",
+                "goal": "Draft launch brief with verified Q4 stats",
+                "token_budget": 11000,
+                "deadline_ms": 180000,
+                "tasks": [
+                    {
+                        "task_id": "t1",
+                        "description": "Extract verified Q4 numbers",
+                        "depends_on": [],
+                        "constraints": ["cite sources"],
+                        "allowed_tools": ["read"],
+                        "evidence_refs": ["ref_01", "ref_02"],
+                        "estimated_tokens": 2000,
+                        "priority": "high",
+                        "worker_role": "worker_research",
+                    },
+                    {
+                        "task_id": "t2",
+                        "description": "Write executive brief from verified numbers",
+                        "depends_on": ["t1"],
+                        "constraints": ["cite sources", "under 200 words"],
+                        "allowed_tools": ["write"],
+                        "evidence_refs": ["ref_01", "ref_02"],
+                        "estimated_tokens": 2000,
+                        "priority": "normal",
+                        "worker_role": "worker_writer",
+                    },
+                ],
+            }
+            reg = register_plan(root, "run_e2e", plan, planner_tokens=400)
+            self.assertEqual(reg["task_count"], 2)
+
+            # Dispatch t1 (t2 must wait because t1 isn't verified yet)
+            d1 = dispatch_next(root, "run_e2e", coordinator_tokens=100)
+            self.assertTrue(d1["dispatched"])
+            self.assertEqual(d1["task_id"], "t1")
+            d_blocked = dispatch_next(root, "run_e2e")
+            self.assertFalse(d_blocked["dispatched"])
+
+            store = RunStore(root, "run_e2e")
+            store.artifacts.put_text("blob://outputs/t1_v1.md", "Q4 revenue: $12M (unverified)")
+            cw1 = complete_worker(root, "run_e2e", task_id="t1", artifact_uri="blob://outputs/t1_v1.md", tokens=1200)
+            self.assertEqual(cw1["status"], "awaiting_verification")
+
+            # Verifier emits REVISE -> surgical rework only on t1
+            v1 = apply_verdict(
+                root,
+                "run_e2e",
+                task_id="t1",
+                verdict_obj={
+                    "verdict": "REVISE",
+                    "score": 0.6,
+                    "failed_checks": ["grounding_evidence"],
+                    "patch_directives": ["Replace Q4 stat with ref_02 value."],
+                },
+                tokens=300,
+            )
+            self.assertEqual(v1["verdict"], "REVISE")
+            self.assertEqual(v1["task_status"], "ready")
+
+            # Re-dispatch t1 carries patch_directives
+            d1_retry = dispatch_next(root, "run_e2e")
+            self.assertEqual(d1_retry["worker_brief"]["patch_directives"], ["Replace Q4 stat with ref_02 value."])
+
+            # Worker leaks a secret accidentally -> strict secret check downgrades PASS to REVISE
+            fake_gh = "ghp_" + "B" * 28
+            store.artifacts.put_text("blob://outputs/t1_v2.md", f"Q4 revenue matches ref_02. token={fake_gh}")
+            complete_worker(root, "run_e2e", task_id="t1", artifact_uri="blob://outputs/t1_v2.md", tokens=800)
+            v1_leak = apply_verdict(
+                root,
+                "run_e2e",
+                task_id="t1",
+                verdict_obj={"verdict": "PASS", "score": 0.95, "failed_checks": [], "patch_directives": []},
+                tokens=200,
+            )
+            self.assertEqual(v1_leak["verdict"], "REVISE")
+            self.assertFalse(v1_leak["secret_scan"]["clean"])
+
+            # Clean fix passes
+            dispatch_next(root, "run_e2e")
+            store.artifacts.put_text("blob://outputs/t1_v3.md", "Q4 revenue matches ref_02.")
+            complete_worker(root, "run_e2e", task_id="t1", artifact_uri="blob://outputs/t1_v3.md", tokens=600)
+            v1_pass = apply_verdict(
+                root,
+                "run_e2e",
+                task_id="t1",
+                verdict_obj={"verdict": "PASS", "score": 0.98, "failed_checks": [], "patch_directives": []},
+                tokens=200,
+            )
+            self.assertEqual(v1_pass["verdict"], "PASS")
+
+            # Cannot finalize before t2 passes
+            with self.assertRaises(ValueError):
+                finalize_run(root, "run_e2e")
+
+            # Now t2 unlocks and receives t1's verified artifact URI as input_ref
+            d2 = dispatch_next(root, "run_e2e")
+            self.assertTrue(d2["dispatched"])
+            self.assertEqual(d2["task_id"], "t2")
+            self.assertIn("blob://outputs/t1_v3.md", d2["worker_brief"]["input_refs"])
+
+            store.artifacts.put_text("blob://outputs/t2_v1.md", "Executive brief grounded in ref_01 and ref_02.")
+            complete_worker(root, "run_e2e", task_id="t2", artifact_uri="blob://outputs/t2_v1.md", tokens=1000)
+            v2_pass = apply_verdict(
+                root,
+                "run_e2e",
+                task_id="t2",
+                verdict_obj={"verdict": "PASS", "score": 0.96, "failed_checks": [], "patch_directives": []},
+                tokens=200,
+            )
+            self.assertTrue(v2_pass["all_verified"])
+
+            log_heartbeat(root, "run_e2e", "coordinator", "all verified")
+            final = finalize_run(root, "run_e2e", decider_tokens=100)
+            self.assertEqual(final["status"], "completed")
+            self.assertIsNotNone(final["cache_key"])
+
+            # Second identical run hits Tier 1 cache with 0 LLM calls!
+            init_run(
+                root,
+                goal="  draft launch brief with verified Q4 stats ",
+                constraints=["under 200 words", "cite sources"],
+                input_refs=["ref_02", "ref_01"],
+                correlation_id="run_hit",
+            )
+            hit = route_run(root, "run_hit")
+            self.assertEqual(hit["tier"], "TIER_1_CACHE")
+            self.assertEqual(hit["llm_calls"], 0)
+
+            status = get_status(root, "run_e2e")
+            self.assertEqual(status["status"], "completed")
+            self.assertEqual(status["dlq_count"], 0)
+            self.assertGreaterEqual(status["event_count"], 10)
+            self.assertEqual(len(read_jsonl(store.events_path)), status["event_count"])
+
+    def test_failure_routes_to_dlq_with_causation_trace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_run(root, goal="dlq test", correlation_id="run_dlq")
+            route_run(root, "run_dlq", complexity="simple")
+            register_plan(
+                root,
+                "run_dlq",
+                {
+                    "plan_id": "p_dlq",
+                    "goal": "dlq test",
+                    "token_budget": 10000,
+                    "deadline_ms": 60000,
+                    "tasks": [
+                        {
+                            "task_id": "t1",
+                            "description": "fail permanently",
+                            "depends_on": [],
+                            "constraints": [],
+                            "allowed_tools": [],
+                            "estimated_tokens": 500,
+                        }
+                    ],
+                },
+            )
+            dispatch_next(root, "run_dlq", agent_id="worker_flaky")
+            fail = record_failure(
+                root,
+                "run_dlq",
+                task_id="t1",
+                agent_id="worker_flaky",
+                error_frame={
+                    "code": "PERMISSION_DENIED",
+                    "severity": "high",
+                    "retryable": False,
+                    "retry_after_ms": 0,
+                    "remediation": "escalate",
+                },
+            )
+            self.assertIsNotNone(fail["dlq_entry"])
+            self.assertTrue(len(fail["dlq_entry"]["causation_trace"]) >= 2)
+
+    def test_cli_smoke_validate_and_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            msg_path = Path(tmp) / "msg.json"
+            msg_path.write_text(
+                json.dumps(
+                    {
+                        "protocol_version": "1.0",
+                        "message_id": "msg_001",
+                        "correlation_id": "run_cli",
+                        "causation_id": None,
+                        "sender": "user",
+                        "recipient": "decider",
+                        "type": "command",
+                        "timestamp": "2026-12-23T12:00:00Z",
+                        "ttl_ms": 30000,
+                        "idempotency_key": "k1",
+                        "expected_version": 0,
+                        "payload": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "toa.py"), "validate", "--schema", "envelope", "--file", str(msg_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(json.loads(proc.stdout)["valid"])
+
+
+if __name__ == "__main__":
+    unittest.main()

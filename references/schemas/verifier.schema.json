@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://team-of-agents.local/schemas/verifier.schema.json",
+  "title": "TOA Verifier Output Schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "score", "failed_checks", "patch_directives"],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["PASS", "REVISE", "ESCALATE"]
+    },
+    "score": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "failed_checks": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "patch_directives": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "gates": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requirement_coverage": { "type": "boolean" },
+        "grounding_evidence": { "type": "boolean" },
+        "quality_safety": { "type": "boolean" },
+        "token_efficiency": { "type": "boolean" }
+      }
+    }
+  }
+}

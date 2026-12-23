@@ -1,0 +1,128 @@
+# Team of Agents (TOA) — Closed-Loop Protocol Specification
+
+Version: `1.0`  
+Platform Scope: Platform-agnostic core specification
+
+## 1. Architecture Overview
+
+TOA replaces open peer-to-peer agent swarms ($O(n^2)$ chatter) with a **closed-loop hub-and-spoke pipeline** consisting of **five distinct roles**:
+
+1. **Decider** (Admission Controller & Final Gatekeeper)
+2. **Planner** (Decomposition Engine)
+3. **Coordinator** (Flow & Bottleneck Controller / "Drum")
+4. **Workers** (Scoped Execution Units)
+5. **Verifier** (Terminal QA Gatekeeper)
+
+Every handoff uses the canonical JSON message envelope ([`envelope.schema.json`](./schemas/envelope.schema.json)) and passes large outputs by reference (`blob://...`) rather than inline dumps.
+
+## 2. Operations-Research Optimization Rules
+
+Default thresholds live in [`defaults.json`](./defaults.json) and can be overridden per run.
+
+### 2.1 Queuing Control (Little's Law & Kingman's Formula)
+- **Little's Law**: track active Work-In-Progress with `L = λW` (active subtasks = arrival rate × average cycle time).
+- **Utilization Factor (baseline)**: `U = ρ / (1 - ρ)`, where `ρ` is utilization (`0 <= ρ < 1`).
+- **Full Kingman G/G/1 Wait-Time Approximation**:
+  $$E[W_q] \approx \frac{c_a^2 + c_s^2}{2} \cdot \frac{\rho}{1 - \rho} \cdot \tau$$
+  where:
+  - `c_a` = coefficient of variation of inter-arrival times
+  - `c_s` = coefficient of variation of service times
+  - `ρ` = utilization ratio
+  - `τ` = mean service time (`ms`)
+- Throttle new dispatches when `ρ >= rho_max` (default `0.80`) or `active_wip >= wip_max` (default `3`).
+- Defer or reject low-value subtasks if variance spikes or orchestrator token overhead (`decider + planner + coordinator`) exceeds `overhead_max_ratio` (default `15%`) of the total budget.
+
+### 2.2 Theory of Constraints (Drum-Buffer-Rope)
+- **Drum**: Coordinator synthesis capacity paces the entire loop.
+- **Buffer**: Verified outputs are persisted in the run's verified output buffer so downstream Workers never stall on upstream retries.
+- **Rope**: Pull new work only when a WIP slot opens (`active_wip < wip_max`), all dependencies are present in the verified output buffer, and the target agent's circuit breaker is closed (or ready for half-open probe).
+
+### 2.3 Shared Budget Ledger (Global vs. Local Optimality)
+- All five roles draw from **one shared token budget** and **one global deadline**.
+- A safety reserve (`qa_reserve = ceil(total_budget * qa_reserve_ratio)`, default `15%`) is locked exclusively for **Verifier** and **Decider** so execution roles can never starve terminal QA and final sign-off.
+- Hard cap: no dispatch is admitted if remaining usable budget is below the estimated cost.
+
+## 3. Tier 1 Cache Matching
+
+- Cache keys are computed from **exact canonical JSON** (`sort_keys=True`, compact separators) of normalized `{ goal, constraints, input_refs }`:
+  - `goal`: trimmed, internal whitespace collapsed, case-folded.
+  - `constraints`: trimmed, deduplicated, sorted.
+  - `input_refs`: trimmed, deduplicated, sorted.
+- Key = SHA-256 hex digest of the canonical JSON string.
+- Optional TTL expiry (`cache_ttl_ms`, default 24 hours). An unexpired hit returns the cached output with **0 LLM calls**.
+
+## 4. Canonical Message Envelope (`1.0`)
+
+Schema: [`schemas/envelope.schema.json`](./schemas/envelope.schema.json)
+
+```json
+{
+  "protocol_version": "1.0",
+  "message_id": "msg_001",
+  "correlation_id": "run_abc123",
+  "causation_id": "msg_000",
+  "sender": "coordinator",
+  "recipient": "verifier",
+  "type": "command",
+  "timestamp": "2026-12-23T12:00:00Z",
+  "ttl_ms": 30000,
+  "idempotency_key": "task_1_attempt_1",
+  "expected_version": 1,
+  "payload": {
+    "task_id": "task_1",
+    "constraints": ["must cite sources", "under 300 words"],
+    "candidate_output_ref": "blob://outputs/task_1_v1",
+    "evidence_refs": ["ref_01", "ref_02"]
+  }
+}
+```
+
+### Artifact URI Scheme (`blob://`)
+- All large artifacts are stored via path-safe `blob://<relative_path>` URIs mapped inside `<run_dir>/artifacts/`.
+- Traversal segments (`..`), absolute paths, backslashes, and null bytes are rejected.
+- Integrity is tracked via SHA-256 checksums in `artifacts_index.json`.
+
+### Optimistic Concurrency (`expected_version`)
+- State mutations verify `expected_version == current_version` before committing.
+- Mismatches fail cleanly with structured error code `CONFLICT`.
+
+## 5. Verifier Output & Four-Gate Validation
+
+Schema: [`schemas/verifier.schema.json`](./schemas/verifier.schema.json)
+
+Compact handoff sent from Coordinator to Verifier:
+`{ "task_id": "...", "constraints": [], "candidate_output_ref": "blob://...", "evidence_refs": [] }`
+
+Four gates:
+1. **Requirement Coverage**: binary pass/fail per constraint.
+2. **Grounding & Evidence Audit**: claims, numbers, dates, and links trace to verified `evidence_refs`.
+3. **Quality & Safety**: clarity, language match, and sensitive-data hygiene (automated secret-scan helper detects API keys, bearer tokens, private keys, and inline secret assignments).
+4. **Token Efficiency**: concise, no bloat, no redundant context dumps.
+
+Verdicts:
+- `PASS`: store verified output in the Coordinator's buffer.
+- `REVISE`: return targeted `patch_directives`; re-run **only** the failing Worker (max `max_revisions = 2`).
+- `ESCALATE`: route unresolved conflict or exhausted revision budget to the Decider.
+
+## 6. Lifecycle Events, Error Frames & Fault Tolerance
+
+- Append-only event log ([`schemas/event.schema.json`](./schemas/event.schema.json)) records:
+  `task.created`, `task.assigned`, `task.started`, `task.progress`, `task.completed`, `task.failed`, `agent.heartbeat`.
+- Structured error frame ([`schemas/error_frame.schema.json`](./schemas/error_frame.schema.json)):
+  codes `TIMEOUT`, `RATE_LIMITED`, `SCHEMA_INVALID`, `TOOL_FAILURE`, `PERMISSION_DENIED`, `CONFLICT`.
+- **Retries**: transient, retryable faults retry with exponential backoff + jitter up to `max_retries` (default `2`).
+- **Circuit Breaker**: trips per agent after `circuit_breaker_threshold` (default `3`) consecutive faults; remains open for `circuit_breaker_cooldown_ms` (default `30000` ms) before allowing a single half-open probe.
+- **Dead-Letter Queue (DLQ)**: unrecoverable or max-retry-exhausted messages are appended to `dlq.jsonl` with their full `causation_id` message trace.
+
+## 7. End-to-End Execution Flow
+
+1. User submits Goal → **Decider** checks Tier 1 cache.
+2. If miss → **Decider** checks WIP cap (`L = λW`) and budget, routing to **Coordinator** (Tier 2 simple) or **Planner** (Tier 3 complex).
+3. **Planner** outputs a validated dependency DAG and shared token budget → sends to **Coordinator**.
+4. **Coordinator** pulls ready subtasks and dispatches to scoped **Workers** (Drum-Buffer-Rope).
+5. **Worker** completes subtask, stores output via `blob://...`, and returns reference + token usage.
+6. **Coordinator** sends compact handoff to **Verifier**.
+7. **Verifier** runs Four-Gate Validation:
+   - `PASS` → store in verified buffer; once all subtasks pass, **Decider** finalizes delivery and updates Tier 1 cache.
+   - `REVISE` → re-run **only** the failing Worker with `patch_directives` (up to `max_revisions`).
+   - `ESCALATE` → **Decider** resolves conflict, replans, or reports failure clearly with DLQ trace.

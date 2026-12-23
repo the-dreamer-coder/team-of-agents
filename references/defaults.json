@@ -1,0 +1,23 @@
+{
+  "policy_version": "1.0",
+  "protocol_version": "1.0",
+  "wip_max": 3,
+  "rho_max": 0.8,
+  "overhead_max_ratio": 0.15,
+  "qa_reserve_ratio": 0.15,
+  "default_total_budget_tokens": 20000,
+  "default_deadline_ms": 300000,
+  "default_ttl_ms": 30000,
+  "cache_ttl_ms": 86400000,
+  "max_retries": 2,
+  "max_revisions": 2,
+  "backoff_base_ms": 500,
+  "backoff_cap_ms": 10000,
+  "circuit_breaker_threshold": 3,
+  "circuit_breaker_cooldown_ms": 30000,
+  "default_ca": 1.0,
+  "default_cs": 1.0,
+  "default_mean_service_time_ms": 5000,
+  "tier2_max_subtasks": 1,
+  "tier2_max_estimated_tokens": 4000
+}

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://team-of-agents.local/schemas/error_frame.schema.json",
+  "title": "TOA Structured Error Frame",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["code", "severity", "retryable", "retry_after_ms", "remediation"],
+  "properties": {
+    "code": {
+      "type": "string",
+      "enum": [
+        "TIMEOUT",
+        "RATE_LIMITED",
+        "SCHEMA_INVALID",
+        "TOOL_FAILURE",
+        "PERMISSION_DENIED",
+        "CONFLICT"
+      ]
+    },
+    "severity": {
+      "type": "string",
+      "enum": ["low", "medium", "high"]
+    },
+    "retryable": {
+      "type": "boolean"
+    },
+    "retry_after_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "remediation": {
+      "type": "string",
+      "enum": ["retry", "reassign", "escalate"]
+    },
+    "message": {
+      "type": "string"
+    }
+  }
+}
