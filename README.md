@@ -41,7 +41,7 @@ flowchart LR
 - **Tier 1 Exact Cache**: Canonical JSON + SHA-256 key of normalized `{ goal, constraints, input_refs }` with optional TTL expiry (0 LLM calls on repeat requests).
 - **Two-Lane Adaptive WIP (Queuing Control)**:
   - **Independent Worker Lane**: lets independent specialized workers run wide in parallel (default `independent_wip_max: 12`) with zero artificial throttle.
-  - **Shared / Drum Lane**: tightly paces tasks touching shared resources or dependencies (default `shared_wip_max: 3`, `rho_max: 0.80`) with collision locks so two workers never edit the same resource at once.
+  - **Shared / Drum Lane**: tightly paces tasks touching shared resources or dependencies (default `shared_wip_max: 3`, `rho_max: 0.80`) with collision locks held **until QA emits `PASS`** (including during `REVISE` rework) so two workers never collide or overwrite unverified edits.
   - **QA Buffer Backpressure**: pauses new dispatches only when waiting reviews hit `qa_buffer_max: 6`, keeping Little's Law (`L = λW`) and Kingman G/G/1 wait times bounded at the bottleneck.
 - **Shared Budget Ledger**: One hard cap across all five roles, a protected QA reserve (`15%` default for Verifier + Decider), and orchestrator overhead throttling above `15%`.
 - **Canonical Envelopes & JSON Schemas**: Draft 2020-12 schemas in [`references/schemas/`](./references/schemas/) validated locally by [`scripts/schemas.py`](./scripts/schemas.py).
@@ -95,7 +95,8 @@ python3 scripts/toa.py scan-secrets --file path/to/output.md
 | `init` | Create a new run with goal, constraints, budget, deadline, and optional policy overrides |
 | `route` | Decider Tier 1 cache check and Tier 2 / Tier 3 admission routing |
 | `plan` | Validate and register a Planner DAG (`plan.schema.json`, cycle check, QA reserve check) |
-| `dispatch` | Coordinator two-lane DBR pull-gate: assign the next ready subtask (with collision locks) |
+| `dispatch` | Coordinator two-lane DBR pull-gate: assign the next ready subtask (with lock-until-PASS collision locks) |
+| `submit-worker` | **Fast single-shot:** store `blob://` artifact, complete Worker, run secret scan, and emit Verifier handoff |
 | `artifact-put` / `artifact-get` | Store or read path-safe `blob://` artifacts with SHA-256 integrity verification |
 | `complete-worker` | Record Worker output & spend and emit compact Verifier handoff |
 | `verify` | Validate Verifier verdict, run secret scan, buffer `PASS`, trigger surgical `REVISE`, or `ESCALATE` |

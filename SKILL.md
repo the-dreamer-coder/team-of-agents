@@ -75,7 +75,7 @@ the reserved QA tokens (`qa_reserve_ratio`), and appends `task.created` events.
 ### 4. Pull-Based Dispatch Loop (Coordinator — Adaptive Two-Lane DBR)
 TOA uses **Two-Lane Adaptive WIP** so independent specialists are never needlessly bottlenecked:
 - **Independent lane** (`lane: "independent"` or auto-selected when a task has no `depends_on` and no `shared_resources`): scales wide up to `independent_wip_max` (default `12`) specialized workers in parallel.
-- **Shared / Drum lane** (`lane: "shared"` or tasks with `depends_on` / `shared_resources`): stays tightly capped at `shared_wip_max` (default `3`, `rho_max: 0.80`) with collision locks so two workers never modify the same resource at once.
+- **Shared / Drum lane** (`lane: "shared"` or tasks with `depends_on` / `shared_resources`): stays tightly capped at `shared_wip_max` (default `3`, `rho_max: 0.80`) with collision locks held **until Verifier emits `PASS`** (including through `awaiting_verification` and any `REVISE` rework) so two workers never collide or overwrite unverified changes.
 - **QA buffer backpressure**: pauses new dispatches only when `awaiting_verification` reaches `qa_buffer_max` (default `6`).
 
 ```bash
@@ -85,28 +85,24 @@ Invoke a scoped `toa-worker` subagent with **only** the returned
 `worker_brief` (`task_id`, `description`, `constraints`, `input_refs`,
 `evidence_refs`, optional `patch_directives`, `lane`, and `allowed_tools`).
 
-### 5. Save Artifact & Complete Worker
+### 5. Submit Artifact, Complete Worker & Secret Scan (Single Shot)
+Use `submit-worker` to store the `blob://` artifact, record token usage, run
+the automated sensitive-data scan, and emit the compact `verifier_handoff` in
+**one** command:
 ```bash
-python3 scripts/toa.py artifact-put \
-  --run-id <correlation_id> \
-  --uri "blob://outputs/<task_id>_v1.md" \
-  --file path/to/worker_output.md
-
-python3 scripts/toa.py complete-worker \
+python3 scripts/toa.py submit-worker \
   --run-id <correlation_id> \
   --task-id <task_id> \
-  --artifact-uri "blob://outputs/<task_id>_v1.md" \
+  --uri "blob://outputs/<task_id>_v1.md" \
+  --file path/to/worker_output.md \
   --tokens <actual_tokens_used>
 ```
-This returns the compact `verifier_handoff` payload (no full context dump).
+*(Individual `artifact-put`, `complete-worker`, and `scan-secrets` commands
+remain available when you need them separately.)*
 
-### 6. Run Secret Hygiene Scan & Verifier (Four-Gate QA)
-Run the automated sensitive-data check first:
-```bash
-python3 scripts/toa.py scan-secrets --run-id <correlation_id> --uri "blob://outputs/<task_id>_v1.md"
-```
-Invoke `toa-verifier` with the compact `verifier_handoff` + secret-scan summary,
-then submit its JSON verdict (`verifier.schema.json`):
+### 6. Run Verifier (Four-Gate QA)
+Invoke `toa-verifier` with the compact `verifier_handoff` + `secret_scan`
+summary from `submit-worker`, then submit its JSON verdict (`verifier.schema.json`):
 ```bash
 python3 scripts/toa.py verify \
   --run-id <correlation_id> \
@@ -114,9 +110,9 @@ python3 scripts/toa.py verify \
   --file path/to/verdict.json \
   --tokens <verifier_tokens_used>
 ```
-- **`PASS`**: stored in verified output buffer. Continue pulling downstream tasks.
-- **`REVISE`**: re-dispatch **only** that failing task with its `patch_directives` (up to `max_revisions`). Never restart already-passed tasks.
-- **`ESCALATE`**: halt affected task and route to Decider for replanning, user clarification, or clean failure report.
+- **`PASS`**: stored in verified output buffer and releases any `shared_resources` lock. Continue pulling downstream tasks.
+- **`REVISE`**: re-dispatch **only** that failing task with its `patch_directives` (up to `max_revisions`); its `shared_resources` lock stays held with rework priority. Never restart already-passed tasks.
+- **`ESCALATE`**: halt affected task, release its lock, and route to Decider for replanning, user clarification, or clean failure report.
 
 ### 7. Handle Errors, Retries, Circuit Breakers & DLQ
 If a Worker or tool fails, submit a structured error frame (`error_frame.schema.json`):

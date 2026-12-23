@@ -78,10 +78,16 @@ def _lane_wip_counts(state: dict[str, Any]) -> tuple[int, int, int]:
     return independent_wip, shared_wip, awaiting_qa
 
 
-def _active_shared_resources(state: dict[str, Any]) -> set[str]:
+def _active_shared_resources(
+    state: dict[str, Any], *, exclude_task_id: str | None = None
+) -> set[str]:
     locked: set[str] = set()
-    for task in state.get("tasks", {}).values():
-        if task.get("status") == "in_progress":
+    for tid, task in state.get("tasks", {}).items():
+        if exclude_task_id and tid == exclude_task_id:
+            continue
+        status = task.get("status")
+        pending_rework = status == "ready" and int(task.get("revisions", 0)) > 0
+        if status in ACTIVE_STATUSES or pending_rework:
             locked.update(task.get("shared_resources", []))
     return locked
 
@@ -500,7 +506,13 @@ def dispatch_next(
             "active_wip": _active_wip(state),
         }
 
-    candidates.sort(key=lambda item: (_priority_rank(item["priority"]), item["task_id"]))
+    candidates.sort(
+        key=lambda item: (
+            0 if int(item.get("revisions", 0)) > 0 else 1,
+            _priority_rank(item["priority"]),
+            item["task_id"],
+        )
+    )
     ind_wip, sh_wip, awaiting_qa = _lane_wip_counts(state)
     qa_buffer_max = int(policy.get("qa_buffer_max", 6))
     if awaiting_qa >= qa_buffer_max:
@@ -514,7 +526,6 @@ def dispatch_next(
             "awaiting_qa": awaiting_qa,
             "qa_buffer_max": qa_buffer_max,
         }
-    locked_resources = _active_shared_resources(state)
 
     chosen: dict[str, Any] | None = None
     target_agent = ""
@@ -540,6 +551,7 @@ def dispatch_next(
                 }
             continue
 
+        locked_resources = _active_shared_resources(state, exclude_task_id=cand["task_id"])
         conflict = sorted(cand_resources & locked_resources)
         if conflict:
             if first_block is None:
@@ -739,6 +751,90 @@ def complete_worker(
         "status": task["status"],
         "message_id": msg["message_id"],
         "verifier_handoff": verifier_handoff,
+        "budget": compute_budget_summary(state["total_budget"], state["spend_by_role"], policy),
+    }
+
+
+def submit_worker(
+    state_root: Path,
+    correlation_id: str,
+    *,
+    task_id: str,
+    artifact_uri: str,
+    file_path: Path,
+    tokens: int = 0,
+    evidence_refs: list[str] | None = None,
+    expected_version: int | None = None,
+) -> dict[str, Any]:
+    """Single-shot artifact-put + complete-worker + secret-scan handoff."""
+    store = RunStore(state_root, correlation_id)
+    state = store.load_state()
+    if task_id not in state["tasks"]:
+        raise KeyError(f"Unknown task_id '{task_id}'")
+    task = state["tasks"][task_id]
+    if task["status"] != "in_progress":
+        raise ValueError(
+            f"Task '{task_id}' must be in_progress to submit (current: {task['status']})"
+        )
+
+    raw_bytes = file_path.read_bytes()
+    artifact_meta = store.artifacts.put_bytes(artifact_uri, raw_bytes)
+    text = raw_bytes.decode("utf-8", errors="replace")
+    secret_report = scan_text(text)
+
+    ver = expected_version if expected_version is not None else state["version"]
+    policy = state["policy"]
+    _add_spend(state, "worker", tokens)
+    if evidence_refs is not None:
+        task["evidence_refs"] = list(dict.fromkeys(task["evidence_refs"] + evidence_refs))
+    task["artifact_uri"] = artifact_uri
+    task["status"] = "awaiting_verification"
+    agent_id = task["assigned_agent"] or task["worker_role"]
+    record_agent_success(state.setdefault("circuit_breakers", {}), agent_id)
+
+    verifier_handoff = {
+        "task_id": task_id,
+        "constraints": task["constraints"],
+        "candidate_output_ref": artifact_uri,
+        "evidence_refs": task["evidence_refs"],
+    }
+    msg = store.append_message(
+        sender="coordinator",
+        recipient="verifier",
+        msg_type="command",
+        payload=verifier_handoff,
+        idempotency_key=f"{task_id}_verify_attempt_{task['attempts']}",
+        expected_version=ver,
+        causation_id=task.get("last_message_id"),
+        ttl_ms=int(policy["default_ttl_ms"]),
+    )
+    task["last_message_id"] = msg["message_id"]
+    state["last_message_id"] = msg["message_id"]
+    store.save_state(state, expected_version=ver)
+
+    store.append_event(
+        "task.progress",
+        agent_id,
+        {"artifact_uri": artifact_uri, "tokens": tokens, "secret_clean": secret_report["clean"]},
+        task_id=task_id,
+        causation_id=msg["message_id"],
+    )
+    store.append_event(
+        "task.completed",
+        agent_id,
+        {"artifact_uri": artifact_uri, "awaiting_verification": True},
+        task_id=task_id,
+        causation_id=msg["message_id"],
+    )
+
+    return {
+        "correlation_id": correlation_id,
+        "task_id": task_id,
+        "status": task["status"],
+        "message_id": msg["message_id"],
+        "artifact": artifact_meta,
+        "verifier_handoff": verifier_handoff,
+        "secret_scan": secret_report,
         "budget": compute_budget_summary(state["total_budget"], state["spend_by_role"], policy),
     }
 

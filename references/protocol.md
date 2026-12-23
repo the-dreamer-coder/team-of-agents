@@ -31,7 +31,7 @@ Default thresholds live in [`defaults.json`](./defaults.json) and can be overrid
   - `τ` = mean service time (`ms`)
 - **Two-Lane Adaptive WIP (Don't throttle independent specialists!)**:
   - **Independent Lane** (`lane: "independent"`, auto-selected when a task has no `depends_on` and no `shared_resources`): scales wide up to `independent_wip_max` (default `12`) specialized workers in parallel with zero premature `ρ` throttling.
-  - **Shared / Drum Lane** (`lane: "shared"`, auto-selected when a task has `depends_on` or `shared_resources`): enforces `shared_wip_max` (default `3`), `ρ < rho_max` (default `0.80`), and resource-collision locks so two workers never mutate the same target at once.
+  - **Shared / Drum Lane** (`lane: "shared"`, auto-selected when a task has `depends_on` or `shared_resources`): enforces `shared_wip_max` (default `3`), `ρ < rho_max` (default `0.80`), and resource-collision locks held across `in_progress`, `awaiting_verification`, and pending `REVISE` rework until Verifier emits `PASS` (or terminal `ESCALATE`/`failed`).
   - **QA Buffer Backpressure**: pauses new dispatches only when `awaiting_verification >= qa_buffer_max` (default `6`), protecting the Verifier Drum from pile-ups.
 - Defer or reject low-value subtasks if variance spikes or orchestrator token overhead (`decider + planner + coordinator`) exceeds `overhead_max_ratio` (default `15%`) of the total budget.
 

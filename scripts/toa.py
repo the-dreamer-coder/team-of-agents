@@ -25,6 +25,7 @@ from scripts.runtime import (
     record_failure,
     register_plan,
     route_run,
+    submit_worker,
 )
 from scripts.schemas import SCHEMA_FILES, SchemaValidationError, validate_instance
 from scripts.storage import (
@@ -106,6 +107,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_cw.add_argument("--tokens", type=int, default=0)
     p_cw.add_argument("--evidence-refs", nargs="*", default=None)
     p_cw.add_argument("--expected-version", type=int, default=None)
+
+    p_sw = sub.add_parser(
+        "submit-worker",
+        help="Single-shot artifact-put + complete-worker + secret-scan handoff",
+    )
+    p_sw.add_argument("--run-id", required=True)
+    p_sw.add_argument("--task-id", required=True)
+    p_sw.add_argument("--uri", required=True)
+    p_sw.add_argument("--file", required=True)
+    p_sw.add_argument("--tokens", type=int, default=0)
+    p_sw.add_argument("--evidence-refs", nargs="*", default=None)
+    p_sw.add_argument("--expected-version", type=int, default=None)
 
     p_ver = sub.add_parser("verify", help="Apply a Verifier output JSON verdict")
     p_ver.add_argument("--run-id", required=True)
@@ -226,6 +239,19 @@ def main(argv: list[str] | None = None) -> int:
                     args.run_id,
                     task_id=args.task_id,
                     artifact_uri=args.artifact_uri,
+                    tokens=args.tokens,
+                    evidence_refs=args.evidence_refs,
+                    expected_version=args.expected_version,
+                )
+            )
+        elif cmd == "submit-worker":
+            _print_json(
+                submit_worker(
+                    state_root,
+                    args.run_id,
+                    task_id=args.task_id,
+                    artifact_uri=args.uri,
+                    file_path=Path(args.file),
                     tokens=args.tokens,
                     evidence_refs=args.evidence_refs,
                     expected_version=args.expected_version,

@@ -38,6 +38,7 @@ from scripts.runtime import (
     record_failure,
     register_plan,
     route_run,
+    submit_worker,
 )
 from scripts.schemas import SCHEMA_FILES, load_schema, validate_instance
 from scripts.storage import (
@@ -677,6 +678,171 @@ class TestTwoLaneAdaptiveWIP(unittest.TestCase):
             qa_blocked = dispatch_next(root, "run_lock")
             self.assertFalse(qa_blocked["dispatched"])
             self.assertIn("QA buffer full", qa_blocked["reason"])
+
+    def test_lock_held_through_qa_and_revise_until_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_run(root, goal="lock until pass", budget=20000, correlation_id="run_lup")
+            route_run(root, "run_lup", complexity="complex")
+            register_plan(
+                root,
+                "run_lup",
+                {
+                    "plan_id": "p_lup",
+                    "goal": "lock until pass",
+                    "token_budget": 15000,
+                    "deadline_ms": 120000,
+                    "tasks": [
+                        {
+                            "task_id": "edit_1",
+                            "description": "First edit to registry.py",
+                            "depends_on": [],
+                            "constraints": ["no secrets"],
+                            "allowed_tools": ["write"],
+                            "shared_resources": ["registry.py"],
+                            "estimated_tokens": 500,
+                            "priority": "normal",
+                        },
+                        {
+                            "task_id": "edit_2",
+                            "description": "Second edit to registry.py",
+                            "depends_on": [],
+                            "constraints": ["no secrets"],
+                            "allowed_tools": ["write"],
+                            "shared_resources": ["registry.py"],
+                            "estimated_tokens": 500,
+                            "priority": "high",
+                        },
+                    ],
+                },
+            )
+            # Explicitly start edit_1 so it holds registry.py
+            d1 = dispatch_next(root, "run_lup", task_id="edit_1")
+            self.assertTrue(d1["dispatched"])
+
+            # Single-shot submit-worker detects synthetic secret inline!
+            dirty_file = root / "dirty.py"
+            dirty_file.write_text("KEY = '" + "sk-" + "Z" * 24 + "'\n", encoding="utf-8")
+            sub_dirty = submit_worker(
+                root,
+                "run_lup",
+                task_id="edit_1",
+                artifact_uri="blob://outputs/edit_1_v1.py",
+                file_path=dirty_file,
+                tokens=200,
+            )
+            self.assertEqual(sub_dirty["status"], "awaiting_verification")
+            self.assertFalse(sub_dirty["secret_scan"]["clean"])
+
+            # Even though edit_1 is now awaiting_verification (NOT in_progress),
+            # edit_2 MUST stay blocked until QA finishes!
+            blocked_qa = dispatch_next(root, "run_lup")
+            self.assertFalse(blocked_qa["dispatched"])
+            self.assertIn("registry.py", blocked_qa["reason"])
+
+            # Verifier downgrades PASS -> REVISE due to secret leak
+            rev = apply_verdict(
+                root,
+                "run_lup",
+                task_id="edit_1",
+                verdict_obj={"verdict": "PASS", "score": 0.9, "failed_checks": [], "patch_directives": []},
+                tokens=100,
+            )
+            self.assertEqual(rev["verdict"], "REVISE")
+
+            # edit_2 (even with higher priority!) MUST still wait while edit_1 reworks
+            blocked_rework = dispatch_next(root, "run_lup", task_id="edit_2")
+            self.assertFalse(blocked_rework["dispatched"])
+            self.assertIn("registry.py", blocked_rework["reason"])
+
+            # Auto dispatch prioritizes edit_1 for surgical rework and lets it re-acquire its own lock
+            d1_retry = dispatch_next(root, "run_lup")
+            self.assertTrue(d1_retry["dispatched"])
+            self.assertEqual(d1_retry["task_id"], "edit_1")
+
+            clean_file = root / "clean.py"
+            clean_file.write_text("register('pricing', fn)\n", encoding="utf-8")
+            sub_clean = submit_worker(
+                root,
+                "run_lup",
+                task_id="edit_1",
+                artifact_uri="blob://outputs/edit_1_v2.py",
+                file_path=clean_file,
+                tokens=150,
+            )
+            self.assertTrue(sub_clean["secret_scan"]["clean"])
+
+            passed = apply_verdict(
+                root,
+                "run_lup",
+                task_id="edit_1",
+                verdict_obj={"verdict": "PASS", "score": 1.0, "failed_checks": [], "patch_directives": []},
+                tokens=100,
+            )
+            self.assertEqual(passed["verdict"], "PASS")
+
+            # NOW edit_2 unlocks immediately!
+            d2 = dispatch_next(root, "run_lup")
+            self.assertTrue(d2["dispatched"])
+            self.assertEqual(d2["task_id"], "edit_2")
+
+    def test_cli_submit_worker_single_shot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / ".toa"
+            init_run(state_dir, goal="cli submit", budget=10000, correlation_id="run_sw")
+            route_run(state_dir, "run_sw", complexity="simple")
+            register_plan(
+                state_dir,
+                "run_sw",
+                {
+                    "plan_id": "p_sw",
+                    "goal": "cli submit",
+                    "token_budget": 8000,
+                    "deadline_ms": 60000,
+                    "tasks": [
+                        {
+                            "task_id": "t1",
+                            "description": "write output",
+                            "depends_on": [],
+                            "constraints": ["clean"],
+                            "allowed_tools": [],
+                            "estimated_tokens": 500,
+                        }
+                    ],
+                },
+            )
+            dispatch_next(state_dir, "run_sw")
+            out_file = root / "out.md"
+            out_file.write_text("Clean verified summary.\n", encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "toa.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "submit-worker",
+                    "--run-id",
+                    "run_sw",
+                    "--task-id",
+                    "t1",
+                    "--uri",
+                    "blob://outputs/t1.md",
+                    "--file",
+                    str(out_file),
+                    "--tokens",
+                    "123",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["status"], "awaiting_verification")
+            self.assertTrue(payload["secret_scan"]["clean"])
+            self.assertEqual(payload["verifier_handoff"]["candidate_output_ref"], "blob://outputs/t1.md")
+            self.assertEqual(payload["budget"]["spend_by_role"]["worker"], 123)
 
 
 if __name__ == "__main__":
