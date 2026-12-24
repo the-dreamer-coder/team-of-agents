@@ -998,6 +998,97 @@ class TestTwoLaneAdaptiveWIP(unittest.TestCase):
             )
 
 
+class TestIntegrityRegressions(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.root = self.dir / "state"
+        repo = Path(__file__).resolve().parent.parent
+        self.plan = json.loads((repo / "examples/document-review/plan.json").read_text())
+
+    def _start(self, run_id, goal, ids=("t1",), refs=()):
+        init_run(self.root, goal=goal, correlation_id=run_id, input_refs=list(refs))
+        route_run(self.root, run_id, complexity="complex")
+        base = self.plan["tasks"][0]
+        tasks = [
+            {**base, "task_id": i, "description": f"{goal} {i}", "depends_on": [],
+             "shared_resources": [], "lane": "independent", "input_refs": []}
+            for i in ids
+        ]
+        register_plan(self.root, run_id, {**self.plan, "tasks": tasks}, use_subtask_cache=False)
+
+    def _submit(self, run_id, tid, uri):
+        out = self.dir / "out.txt"
+        out.write_text(f"output {tid}")
+        dispatch_next(self.root, run_id, task_id=tid)
+        submit_worker(self.root, run_id, task_id=tid, artifact_uri=uri, file_path=out)
+
+    def _pass(self, run_id, tid):
+        verdict = {
+            "verdict": "PASS", "score": 1.0, "failed_checks": [], "patch_directives": [],
+            "gates": {"requirement_coverage": True, "grounding_evidence": True,
+                      "quality_safety": True, "token_efficiency": True},
+        }
+        apply_verdict(self.root, run_id, task_id=tid, verdict_obj=verdict, cache_subtasks=False)
+
+    def test_artifact_cannot_be_replaced(self) -> None:
+        self._start("a", "goal a", ids=("t1", "t2"))
+        self._submit("a", "t1", "blob://o/x.md")
+        self._pass("a", "t1")
+        with self.assertRaises(ValueError):
+            self._submit("a", "t2", "blob://o/x.md")
+        RunStore(self.root, "a").artifacts.put_bytes("blob://o/x.md", b"tampered")
+        submit_out = self.dir / "out.txt"
+        submit_worker(self.root, "a", task_id="t2", artifact_uri="blob://o/y.md", file_path=submit_out)
+        self._pass("a", "t2")
+        with self.assertRaisesRegex(ValueError, "changed after verification"):
+            finalize_run(self.root, "a")
+
+    def test_cache_hit_artifacts_are_readable_in_new_run(self) -> None:
+        self._start("a", "goal a")
+        self._submit("a", "t1", "blob://o/x.md")
+        self._pass("a", "t1")
+        finalize_run(self.root, "a")
+        init_run(self.root, goal="goal a", correlation_id="b")
+        self.assertEqual(route_run(self.root, "b")["tier"], "TIER_1_CACHE")
+        self.assertEqual(RunStore(self.root, "b").artifacts.get_text("blob://o/x.md"), "output t1")
+
+    def test_changed_inputs_miss_the_cache(self) -> None:
+        folder = self.dir / "src"
+        folder.mkdir()
+        for name, when in (("mid", "before"), ("late", "after")):
+            (folder / "f").write_text("v1")
+            self._start(name, name, refs=[str(folder)])
+            self._submit(name, "t1", "blob://o/x.md")
+            self._pass(name, "t1")
+            if when == "before":
+                (folder / "f").write_text("v2")
+            finalize_run(self.root, name)
+            if when == "after":
+                (folder / "f").write_text("v2")
+            init_run(self.root, goal=name, correlation_id=f"{name}2", input_refs=[str(folder)])
+            self.assertNotEqual(route_run(self.root, f"{name}2")["tier"], "TIER_1_CACHE")
+
+    def test_scanner_catches_prefixed_and_quoted_names(self) -> None:
+        for text in (
+            "DB_PASSWORD=" + "x" * 16,
+            "OPENAI_API_KEY=" + "a1" * 10,
+            '{"password": "' + "x" * 16 + '"}',
+            "AWS_SECRET_ACCESS_KEY=" + "b2" * 20,
+        ):
+            self.assertFalse(scan_text(text)["clean"], text)
+
+    def test_verified_task_cannot_be_failed(self) -> None:
+        self._start("a", "goal a")
+        self._submit("a", "t1", "blob://o/x.md")
+        self._pass("a", "t1")
+        frame = {"code": "TOOL_FAILURE", "severity": "low", "retryable": True,
+                 "retry_after_ms": 0, "remediation": "retry", "message": "late"}
+        with self.assertRaises(ValueError):
+            record_failure(self.root, "a", task_id="t1", agent_id="z", error_frame=frame)
+
+
 class TestQuickWinsAndTemplates(unittest.TestCase):
     def test_tier1_cache_invalidates_when_referenced_file_changes_or_disappears(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
