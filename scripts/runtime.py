@@ -25,6 +25,7 @@ from .or_engine import (
 )
 from .schemas import assert_valid
 from .storage import (
+    ArtifactIntegrityError,
     RunStore,
     Tier1Cache,
     fingerprint_inputs,
@@ -179,6 +180,34 @@ def _priority_rank(priority: str) -> int:
     return {"high": 0, "normal": 1, "low": 2}.get(priority, 1)
 
 
+def _assert_uri_unclaimed(state: dict[str, Any], task_id: str, uri: str) -> None:
+    for other_id, other in state.get("tasks", {}).items():
+        if other_id != task_id and other.get("artifact_uri") == uri:
+            raise ValueError(f"Artifact URI {uri!r} already belongs to task '{other_id}'")
+
+
+def _restore_cached_artifacts(state_root: Path, store: RunStore, entry: dict[str, Any]) -> bool:
+    """Copy a cached delivery's artifacts into this run. False means treat as a miss."""
+    result = entry.get("result")
+    source_id = entry.get("source_run_id")
+    if not source_id or not isinstance(result, dict) or not result.get("artifacts"):
+        return True
+    source = RunStore(state_root, source_id)
+    hashes = result.get("artifact_sha256", {})
+    copies = []
+    try:
+        for tid, uri in result["artifacts"].items():
+            data = source.artifacts.get_bytes(uri, verify_integrity=True)
+            if hashes.get(tid) and sha256_bytes(data) != hashes[tid]:
+                return False
+            copies.append((uri, data))
+    except (FileNotFoundError, ArtifactIntegrityError):
+        return False
+    for uri, data in copies:
+        store.artifacts.put_bytes(uri, data)
+    return True
+
+
 def init_run(
     state_root: Path,
     *,
@@ -296,7 +325,7 @@ def route_run(
         input_fingerprints=current_fps,
         current_time_ms=current_time_ms,
     )
-    if cached is not None:
+    if cached is not None and _restore_cached_artifacts(state_root, store, cached):
         state["tier"] = "TIER_1_CACHE"
         state["status"] = "completed_from_cache"
         state["final_delivery"] = {
@@ -371,6 +400,7 @@ def route_run(
         next_role = "coordinator" if is_simple else "planner"
 
     state["tier"] = tier
+    state["input_fingerprints"] = current_fps
     state["status"] = "routed"
     msg = store.append_message(
         sender="decider",
@@ -826,6 +856,7 @@ def complete_worker(
             f"Task '{task_id}' must be in_progress to complete (current: {task['status']})"
         )
 
+    _assert_uri_unclaimed(state, task_id, artifact_uri)
     # Confirm artifact exists and passes integrity check
     raw_bytes = store.artifacts.get_bytes(artifact_uri, verify_integrity=True)
     if tokens is None:
@@ -915,6 +946,7 @@ def submit_worker(
             f"Task '{task_id}' must be in_progress to submit (current: {task['status']})"
         )
 
+    _assert_uri_unclaimed(state, task_id, artifact_uri)
     raw_bytes = file_path.read_bytes()
     artifact_meta = store.artifacts.put_bytes(artifact_uri, raw_bytes)
     text = raw_bytes.decode("utf-8", errors="replace")
@@ -1076,6 +1108,8 @@ def apply_verdict(
         if (
             cache_subtasks
             and artifact_bytes is not None
+            and fingerprint_inputs(task.get("input_refs", []), artifact_store=store.artifacts)
+            == task.get("input_fingerprints", {})
             and (secret_report is None or secret_report["clean"])
         ):
             dep_hashes = {
@@ -1204,6 +1238,10 @@ def record_failure(
     if task_id not in state["tasks"]:
         raise KeyError(f"Unknown task_id '{task_id}'")
     task = state["tasks"][task_id]
+    if task["status"] not in ACTIVE_STATUSES:
+        raise ValueError(
+            f"Task '{task_id}' must be active to fail (current: {task['status']})"
+        )
 
     breaker, just_tripped = record_agent_failure(
         state.setdefault("circuit_breakers", {}),
@@ -1291,6 +1329,15 @@ def finalize_run(
             f"Cannot finalize: unverified tasks remain: {', '.join(sorted(unverified))}"
         )
 
+    for tid, buf in state["verified_buffer"].items():
+        approved = buf.get("artifact_sha256")
+        if approved:
+            data = store.artifacts.get_bytes(buf["artifact_uri"], verify_integrity=False)
+            if sha256_bytes(data) != approved:
+                raise ValueError(
+                    f"Cannot finalize: artifact for '{tid}' changed after verification"
+                )
+
     _add_spend(state, "decider", decider_tokens)
     delivery = {
         "delivered_at": utc_now_iso(),
@@ -1299,13 +1346,17 @@ def finalize_run(
             tid: buf["artifact_uri"]
             for tid, buf in sorted(state["verified_buffer"].items())
         },
+        "artifact_sha256": {
+            tid: buf.get("artifact_sha256")
+            for tid, buf in sorted(state["verified_buffer"].items())
+        },
     }
     state["status"] = "completed"
     state["final_delivery"] = delivery
 
     cache_entry = None
-    if cache_result:
-        in_fps = fingerprint_inputs(state.get("input_refs", []), artifact_store=store.artifacts)
+    in_fps = fingerprint_inputs(state.get("input_refs", []), artifact_store=store.artifacts)
+    if cache_result and state.get("input_fingerprints", in_fps) == in_fps:
         cache_entry = store.cache.put(
             state["goal"],
             delivery,

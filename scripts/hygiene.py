@@ -21,7 +21,7 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "inline_secret_assignment",
         re.compile(
-            r"""\b(?:api[_-]?key|secret|password|passwd|access[_-]?token)\s*[:=]\s*['"]?[A-Za-z0-9\-._~+/!@#$%^&*]{12,}['"]?""",
+            r"""(?:api[_-]?key|secret(?:[_-]?access)?(?:[_-]?key)?|password|passwd|access[_-]?token)['"]?\s*[:=]\s*['"]?[A-Za-z0-9\-._~+/!@#$%^&*]{12,}['"]?""",
             re.IGNORECASE,
         ),
     ),

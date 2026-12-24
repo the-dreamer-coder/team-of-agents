@@ -67,6 +67,17 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _fingerprint_dir(root: Path) -> str:
+    """Hash every file's relative path and content, ignoring VCS and run state."""
+    skip = {".git", ".toa", "__pycache__"}
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root)
+        if path.is_file() and not skip.intersection(rel.parts):
+            digest.update(f"{rel.as_posix()}\0{sha256_bytes(path.read_bytes())}\n".encode())
+    return digest.hexdigest()
+
+
 def fingerprint_inputs(
     input_refs: list[str] | None = None,
     *,
@@ -95,7 +106,9 @@ def fingerprint_inputs(
         candidate = Path(raw)
         if not candidate.is_absolute() and base_dir is not None:
             candidate = base_dir / candidate
-        if candidate.is_file():
+        if candidate.is_dir():
+            fingerprints[raw] = _fingerprint_dir(candidate)
+        elif candidate.is_file():
             fingerprints[raw] = sha256_bytes(candidate.read_bytes())
         else:
             fingerprints[raw] = "symbolic"
