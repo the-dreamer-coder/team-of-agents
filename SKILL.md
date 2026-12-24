@@ -111,7 +111,9 @@ python3 scripts/toa.py submit-worker \
   with `send_message` (and batch ready artifacts from the same wave together)
   instead of spinning up new subagents.
 - Send only the compact `handoff` + `clean` / `findings` summary from
-  `submit-worker`, then submit its JSON verdict (`verifier.schema.json`):
+  `submit-worker` (if including source context inline, use **exact verbatim
+  excerpts** or `evidence_refs`—never paraphrased summaries, which can trigger
+  false-alarm `REVISE` loops), then submit its JSON verdict (`verifier.schema.json`):
 ```bash
 python3 scripts/toa.py verify \
   --run-id <correlation_id> \

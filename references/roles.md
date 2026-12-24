@@ -37,7 +37,7 @@ TOA uses **five distinct roles** with strict context and tool boundaries. Every 
   - Pull ready tasks (all `depends_on` verified in buffer) using **Two-Lane Adaptive WIP**: independent workers run wide up to `independent_wip_max` (default `12`), while shared-lane tasks enforce `shared_wip_max` (default `3`), `ρ < rho_max`, and `shared_resources` collision locks; pause new dispatches when `awaiting_verification >= qa_buffer_max` (default `6`).
   - Dispatch scoped envelopes to Workers (`toa.py dispatch`).
   - Maintain the verified output buffer so downstream Workers never block on upstream retries.
-  - Send compact handoffs to **one reused Verifier session** (`{ task_id, ref, constraints[], evidence_refs[] }`) rather than spawning a fresh Verifier per task.
+  - Send compact handoffs to **one reused Verifier session** (`{ task_id, ref, constraints[], evidence_refs[] }`) rather than spawning a fresh Verifier per task. **Never paraphrase or shorten source facts** sent to the Verifier—pass exact verbatim excerpts or file references (redacting secrets only) so missing qualifiers don't trigger false-alarm `REVISE` rework.
   - Execute **surgical rework**: on `REVISE`, re-run **only** the failing subtask with `patch_directives` — never restart passed tasks.
   - Record failures through `toa.py fail` so backoff, circuit breakers, and DLQ tracing run deterministically.
 - **System Prompt Contract**:

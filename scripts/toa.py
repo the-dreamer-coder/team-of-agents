@@ -224,6 +224,83 @@ def _compact_result(cmd: str, data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def _quiet_result(cmd: str, data: dict[str, Any]) -> dict[str, Any]:
+    """Ultra-minimal JSON for orchestrators that already hold task descriptions/constraints.
+
+    Always preserves safety warnings (secret findings), rework patch_directives,
+    DLQ references, circuit breaker trips, and denial reasons.
+    """
+    if cmd == "init":
+        return {"run_id": data["correlation_id"], "ok": True}
+    if cmd == "route":
+        if data["tier"] == "TIER_1_CACHE":
+            return {"tier": data["tier"], "llm_calls": 0, "result": data["cached_result"]}
+        if data["tier"] == "REJECTED_ADMISSION":
+            return {"tier": data["tier"], "admitted": False, "reasons": data["reasons"]}
+        return {"tier": data["tier"], "next": data["next_role"]}
+    if cmd == "plan":
+        out: dict[str, Any] = {"ok": True, "tasks": data["task_count"]}
+        if data.get("cached_tasks"):
+            out["cached"] = data["cached_tasks"]
+            out["saved_tok"] = data["cache_tokens_saved"]
+        return out
+    if cmd == "dispatch":
+        if not data["dispatched"]:
+            out = {"ok": False, "reason": data["reason"]}
+            if data.get("task_id"):
+                out["task"] = data["task_id"]
+            return out
+        lane = data["lane"]
+        lane_stats = data["lanes"][lane]
+        out = {
+            "ok": True,
+            "task": data["task_id"],
+            "lane": lane,
+            "wip": f"{lane_stats['active_wip'] + 1}/{lane_stats['wip_max']}",
+        }
+        brief = data.get("worker_brief", {})
+        if brief.get("patch_directives"):
+            out["patch_directives"] = brief["patch_directives"]
+        if data.get("warnings"):
+            out["warnings"] = data["warnings"]
+        return out
+    if cmd == "submit-worker":
+        scan = data["secret_scan"]
+        out = {
+            "task": data["task_id"],
+            "ref": data["verifier_handoff"]["candidate_output_ref"],
+            "clean": scan["clean"],
+        }
+        if not scan["clean"]:
+            out["findings"] = scan["findings"]
+        return out
+    if cmd == "complete-worker":
+        return {
+            "task": data["task_id"],
+            "ref": data["verifier_handoff"]["candidate_output_ref"],
+            "status": data["status"],
+        }
+    if cmd == "verify":
+        out = {
+            "task": data["task_id"],
+            "verdict": data["verdict"],
+            "all_verified": data["all_verified"],
+        }
+        scan = data.get("secret_scan")
+        if scan and not scan["clean"]:
+            out["secret_clean"] = False
+            out["findings"] = scan["findings"]
+        if data.get("dlq_entry"):
+            out["dlq"] = data["dlq_entry"]["dlq_id"]
+        return out
+    if cmd == "finalize":
+        out = {"status": data["status"], "spent": data["budget"]["total_spent"]}
+        if data.get("cache_tokens_saved"):
+            out["saved_tok"] = data["cache_tokens_saved"]
+        return out
+    return _compact_result(cmd, data)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="toa",
@@ -238,6 +315,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--verbose",
         action="store_true",
         help="Emit full pretty-printed telemetry JSON instead of compact token-diet output",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Emit ultra-minimal JSON dropping echoed description/constraints (preserves errors, secret findings, and patch_directives)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -369,8 +451,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cmd = args.command
         verbose = bool(args.verbose)
+        quiet = bool(args.quiet) and not verbose
         emit = lambda payload: _print_json(  # noqa: E731
-            payload if verbose else _compact_result(cmd, payload), verbose=verbose
+            payload if verbose else (_quiet_result(cmd, payload) if quiet else _compact_result(cmd, payload)),
+            verbose=verbose,
         )
         if cmd == "init":
             overrides = _read_json_arg(args.policy_file) if args.policy_file else None

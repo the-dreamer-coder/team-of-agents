@@ -102,7 +102,7 @@ python3 scripts/toa.py scan-secrets --file path/to/output.md
 
 ## CLI Commands
 
-Global flags: `--state-dir <path>` (default `.toa`), `--verbose` (full pretty-printed telemetry instead of compact token-diet output).
+Global flags: `--state-dir <path>` (default `.toa`), `--quiet` (ultra-minimal single-line JSON dropping echoed `description`/`constraints` while always preserving errors, secret `findings`, and `patch_directives`), `--verbose` (full pretty-printed telemetry instead of compact token-diet output).
 
 | Command | Purpose |
 | --- | --- |

@@ -1370,6 +1370,85 @@ class TestQuickWinsAndTemplates(unittest.TestCase):
             self.assertEqual(validate_instance("plan", plan), [], f"Invalid plan in {name}")
             self.assertEqual(validate_instance("verifier", verdict), [], f"Invalid sample_verdict in {name}")
 
+    def test_quiet_mode_trims_echoes_and_preserves_safety_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / ".toa"
+            plan_path = root / "plan.json"
+            long_desc = "Verify quarterly revenue figures, check citations, and ensure zero leaked credentials across all sections."
+            constraints = ["under 150 words", "final figures only", "no secrets", "cite sources"]
+            plan_path.write_text(
+                json.dumps(
+                    {
+                        "plan_id": "p_quiet",
+                        "goal": "quiet test",
+                        "token_budget": 10000,
+                        "deadline_ms": 60000,
+                        "tasks": [
+                            {
+                                "task_id": "t1",
+                                "description": long_desc,
+                                "depends_on": [],
+                                "constraints": constraints,
+                                "allowed_tools": [],
+                                "estimated_tokens": 500,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            def cli(args: list[str], *, quiet: bool = False) -> tuple[str, dict]:
+                cmd = [sys.executable, str(REPO_ROOT / "scripts" / "toa.py"), "--state-dir", str(state_dir)]
+                if quiet:
+                    cmd.append("--quiet")
+                proc = subprocess.run(cmd + args, capture_output=True, text=True, check=True)
+                return proc.stdout.strip(), json.loads(proc.stdout)
+
+            cli(["init", "--run-id", "rq", "--goal", "quiet test", "--budget", "12000"], quiet=True)
+            cli(["route", "--run-id", "rq", "--complexity", "auto", "--tasks", "1"], quiet=True)
+            cli(["plan", "--run-id", "rq", "--file", str(plan_path)], quiet=True)
+
+            # Default dispatch keeps full brief; --quiet drops echoed description/constraints
+            cli(["init", "--run-id", "rd", "--goal", "default test", "--budget", "12000"])
+            cli(["route", "--run-id", "rd", "--complexity", "auto", "--tasks", "1"])
+            cli(["plan", "--run-id", "rd", "--file", str(plan_path)])
+            d_def_raw, d_def = cli(["dispatch", "--run-id", "rd"])
+            d_qui_raw, d_qui = cli(["dispatch", "--run-id", "rq"], quiet=True)
+            self.assertIn("brief", d_def)
+            self.assertNotIn("brief", d_qui)
+            self.assertLess(len(d_qui_raw), len(d_def_raw) * 0.5)
+
+            # Secret leak findings MUST still appear in --quiet mode!
+            dirty = root / "dirty.txt"
+            dirty.write_text("TOKEN=" + "sk-" + "Q" * 24 + "\n", encoding="utf-8")
+            _, s_qui = cli(
+                ["submit-worker", "--run-id", "rq", "--task-id", "t1", "--uri", "blob://o/t1.txt", "--file", str(dirty)],
+                quiet=True,
+            )
+            self.assertFalse(s_qui["clean"])
+            self.assertTrue(len(s_qui["findings"]) >= 1)
+
+            # REVISE patch_directives MUST still appear on rework dispatch in --quiet mode!
+            rev_file = root / "rev.json"
+            rev_file.write_text(
+                json.dumps(
+                    {
+                        "verdict": "REVISE",
+                        "score": 0.4,
+                        "failed_checks": ["secret_leak"],
+                        "patch_directives": ["Remove leaked API key on line 1"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _, v_qui = cli(["verify", "--run-id", "rq", "--task-id", "t1", "--file", str(rev_file)], quiet=True)
+            self.assertEqual(v_qui["verdict"], "REVISE")
+            self.assertFalse(v_qui["secret_clean"])
+            _, dr_qui = cli(["dispatch", "--run-id", "rq"], quiet=True)
+            self.assertEqual(dr_qui["patch_directives"], ["Remove leaked API key on line 1"])
+
 
 if __name__ == "__main__":
     unittest.main()
