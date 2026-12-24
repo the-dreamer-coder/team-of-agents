@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .or_engine import compute_budget_summary, compute_two_lane_metrics
+from .pricing import summarize_run_cost
 from .storage import RunStore, read_jsonl
 
 _STATUS_COLORS = {
@@ -43,6 +44,7 @@ def render_run_html(state_root: Path, correlation_id: str) -> str:
     store = RunStore(state_root, correlation_id)
     state = store.load_state()
     policy = state["policy"]
+    cost = summarize_run_cost(state)
     tasks = list(state.get("tasks", {}).values())
     events = read_jsonl(store.events_path)
     dlq = read_jsonl(store.dlq_path)
@@ -228,9 +230,14 @@ def render_run_html(state_root: Path, correlation_id: str) -> str:
       <div class="kpi-sub">Target cap: {overhead_cap_pct}% ({budget['orchestrator_spent']:,} tok)</div>
     </div>
     <div class="card">
-      <div class="kpi-label">Cache Tokens Saved</div>
-      <div class="kpi-val">{tokens_saved:,}</div>
-      <div class="kpi-sub">Secret issues: {secret_issues} · DLQ: {len(dlq)}</div>
+      <div class="kpi-label">Cache Savings</div>
+      <div class="kpi-val">{tokens_saved:,} tok</div>
+      <div class="kpi-sub">Est. saved: ${cost['saved_usd']:.4f} · Secrets: {secret_issues} · DLQ: {len(dlq)}</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Model Cost (USD)</div>
+      <div class="kpi-val">${cost['cost_usd']:.4f}</div>
+      <div class="kpi-sub">{_esc(cost['model'])} · {_esc(cost['cost_basis'])}</div>
     </div>
   </section>
 

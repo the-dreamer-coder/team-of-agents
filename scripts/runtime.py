@@ -23,6 +23,7 @@ from .or_engine import (
     compute_two_lane_metrics,
     evaluate_admission,
 )
+from .pricing import summarize_run_cost
 from .schemas import assert_valid
 from .storage import (
     ArtifactIntegrityError,
@@ -314,6 +315,7 @@ def route_run(
     store = RunStore(state_root, correlation_id)
     state = store.load_state()
     expected = state["version"]
+    store.assert_version(expected)
     policy = state["policy"]
 
     # Tier 1: exact canonical SHA-256 cache check with file-change validation
@@ -459,6 +461,7 @@ def register_plan(
     store = RunStore(state_root, correlation_id)
     state = store.load_state()
     ver = expected_version if expected_version is not None else state["version"]
+    store.assert_version(ver)
     policy = state["policy"]
 
     if int(plan["token_budget"]) > int(state["total_budget"]):
@@ -642,6 +645,7 @@ def dispatch_next(
     store = RunStore(state_root, correlation_id)
     state = store.load_state()
     ver = expected_version if expected_version is not None else state["version"]
+    store.assert_version(ver)
     policy = state["policy"]
     ts_ms = current_time_ms if current_time_ms is not None else now_ms()
     verified = set(state.get("verified_buffer", {}).keys())
@@ -846,6 +850,7 @@ def complete_worker(
     store = RunStore(state_root, correlation_id)
     state = store.load_state()
     ver = expected_version if expected_version is not None else state["version"]
+    store.assert_version(ver)
     policy = state["policy"]
 
     if task_id not in state["tasks"]:
@@ -961,6 +966,7 @@ def submit_worker(
         tokens_source = "exact"
 
     ver = expected_version if expected_version is not None else state["version"]
+    store.assert_version(ver)
     policy = state["policy"]
     _add_spend(state, "worker", actual_tokens, source=tokens_source)
     task["worker_tokens"] = int(task.get("worker_tokens", 0)) + actual_tokens
@@ -1042,6 +1048,7 @@ def apply_verdict(
     store = RunStore(state_root, correlation_id)
     state = store.load_state()
     ver = expected_version if expected_version is not None else state["version"]
+    store.assert_version(ver)
     policy = state["policy"]
 
     if task_id not in state["tasks"]:
@@ -1232,6 +1239,7 @@ def record_failure(
     store = RunStore(state_root, correlation_id)
     state = store.load_state()
     ver = expected_version if expected_version is not None else state["version"]
+    store.assert_version(ver)
     policy = state["policy"]
     ts_ms = current_time_ms if current_time_ms is not None else now_ms()
 
@@ -1317,6 +1325,7 @@ def finalize_run(
     store = RunStore(state_root, correlation_id)
     state = store.load_state()
     ver = expected_version if expected_version is not None else state["version"]
+    store.assert_version(ver)
     policy = state["policy"]
 
     if not state.get("tasks"):
@@ -1447,11 +1456,32 @@ def get_status(
         "queue": queue,
         "lanes": lanes,
         "budget": budget,
+        "cost": summarize_run_cost(state),
         "circuit_breakers": state["circuit_breakers"],
         "event_count": len(events),
         "dlq_count": len(dlq_entries),
         "final_delivery": state["final_delivery"],
     }
+
+
+def record_token_io(
+    state_root: Path,
+    correlation_id: str,
+    *,
+    input_tokens: int,
+    output_tokens: int,
+    model: str | None = None,
+) -> dict[str, Any]:
+    """Accumulate exact provider-reported input/output token counts for USD billing math."""
+    store = RunStore(state_root, correlation_id)
+    state = store.load_state()
+    io = state.setdefault("token_io_totals", {"input_tokens": 0, "output_tokens": 0})
+    io["input_tokens"] = int(io.get("input_tokens", 0)) + max(0, int(input_tokens))
+    io["output_tokens"] = int(io.get("output_tokens", 0)) + max(0, int(output_tokens))
+    if model:
+        state["model"] = model
+    store.save_state(state, expected_version=state["version"])
+    return summarize_run_cost(state)
 
 
 def log_heartbeat(

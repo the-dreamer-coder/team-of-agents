@@ -13,8 +13,9 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scripts.hygiene import scan_text
+from scripts.hygiene import redact_text, scan_text
 from scripts.report import write_run_report
+from scripts.runner import execute_run
 from scripts.runtime import (
     apply_verdict,
     complete_worker,
@@ -215,6 +216,20 @@ def _compact_result(cmd: str, data: dict[str, Any]) -> dict[str, Any]:
             "report": data["report_path"],
             "bytes": data["size_bytes"],
         }
+    if cmd == "run":
+        out = {
+            "run_id": data["correlation_id"],
+            "tier": data["tier"],
+            "status": data["status"],
+            "cache_hit": data["cache_hit"],
+            "llm_calls": data["llm_calls"],
+            "tokens": data["total_tokens"],
+            "cost_usd": data["cost"]["cost_usd"],
+            "output": data["output"],
+        }
+        if data.get("report_path"):
+            out["report"] = data["report_path"]
+        return out
     if cmd == "heartbeat":
         return {
             "ok": True,
@@ -435,6 +450,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--run-id", default=None)
     p_scan.add_argument("--uri", default=None)
 
+    p_red = sub.add_parser("redact", help="Mask likely secrets in a file safely")
+    p_red.add_argument("--file", required=True)
+    p_red.add_argument("--out", default=None, help="Output file path (prints redacted text to stdout if omitted)")
+
+    p_run = sub.add_parser("run", help="One-command closed-loop TOA runner (mock, gemini, openai, anthropic)")
+    p_run.add_argument("--goal", required=True)
+    p_run.add_argument("--provider", choices=["mock", "gemini", "openai", "anthropic"], default="mock")
+    p_run.add_argument("--model", default=None)
+    p_run.add_argument("--constraints", nargs="*", default=[])
+    p_run.add_argument("--context", default=None, help="Inline context text")
+    p_run.add_argument("--input-files", nargs="*", default=[], help="Local input file paths (fingerprinted for cache)")
+    p_run.add_argument("--budget", type=int, default=20000)
+    p_run.add_argument("--complexity", choices=["auto", "simple", "complex"], default="auto")
+    p_run.add_argument("--tasks", type=int, default=1, help="Estimated subtask count for auto-tier routing")
+    p_run.add_argument("--run-id", default=None)
+    p_run.add_argument("--report", default=None, help="Optional path to write offline HTML dashboard")
+    p_run.add_argument("--no-subtask-cache", action="store_true")
+
     p_cget = sub.add_parser("cache-get", help="Check Tier 1 cache directly")
     p_cget.add_argument("--goal", required=True)
     p_cget.add_argument("--constraints", nargs="*", default=[])
@@ -614,6 +647,33 @@ def main(argv: list[str] | None = None) -> int:
             report = scan_text(text)
             _print_json(report, verbose=verbose)
             return 0 if report["clean"] else 2
+        elif cmd == "redact":
+            raw = Path(args.file).read_text(encoding="utf-8")
+            cleaned, count = redact_text(raw)
+            if args.out:
+                out_path = Path(args.out)
+                out_path.write_text(cleaned, encoding="utf-8")
+                _print_json({"ok": True, "out": str(out_path), "redacted_count": count}, verbose=verbose)
+            else:
+                print(cleaned, end="" if cleaned.endswith("\n") else "\n")
+        elif cmd == "run":
+            emit(
+                execute_run(
+                    state_root,
+                    goal=args.goal,
+                    provider=args.provider,
+                    model=args.model,
+                    constraints=args.constraints,
+                    context_text=args.context,
+                    input_files=args.input_files,
+                    budget=args.budget,
+                    complexity=args.complexity,
+                    task_count=args.tasks,
+                    run_id=args.run_id,
+                    report_path=Path(args.report) if args.report else None,
+                    use_subtask_cache=not args.no_subtask_cache,
+                )
+            )
         elif cmd == "cache-get":
             hit = Tier1Cache(state_root).get(args.goal, args.constraints, args.input_refs)
             _print_json({"hit": hit is not None, "entry": hit}, verbose=verbose)

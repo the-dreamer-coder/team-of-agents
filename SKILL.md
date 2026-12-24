@@ -47,9 +47,11 @@ For non-Antigravity hosts, ignore the table above and follow
 
 Always run commands relative to the skill directory (or pass the path to
 `scripts/toa.py`). All CLI commands emit **compact single-line token-diet JSON**
-by default so orchestration bookkeeping stays tiny; pass `--verbose` only when
-you need full pretty-printed telemetry (`lanes`, `queue`, `budget`, Kingman
-stats), or run `status` for the full diagnostic report.
+by default so orchestration bookkeeping stays tiny; pass `--quiet` to drop
+echoed descriptions/constraints (preserving errors, secret `findings`, and
+`patch_directives`), or `--verbose` when you need full pretty-printed telemetry.
+
+> **Fastest standalone run:** `python3 scripts/toa.py run --provider mock|gemini|openai|anthropic --goal "..." --input-files ... --report report.html` runs the entire closed-loop pipeline with exact provider token counts, USD cost tracking, caching, secret scanning, and optional HTML report in one command. *(Use `redact --file <path>` to mask secrets safely before passing text along.)*
 
 ### 1. Initialize Run (Decider)
 ```bash

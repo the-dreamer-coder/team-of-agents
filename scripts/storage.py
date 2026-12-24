@@ -216,15 +216,20 @@ def read_json(path: Path) -> Any:
         return json.load(fh)
 
 
-def append_jsonl(path: Path, record: dict[str, Any]) -> None:
-    """Append one compact JSON object line safely with flush + fsync."""
+def _append_jsonl_unlocked(path: Path, record: dict[str, Any]) -> None:
+    """Append one compact JSON line (caller must already hold the matching lock)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    """Append one compact JSON object line safely with flush + fsync."""
     with file_lock(path.with_suffix(path.suffix + ".lock")):
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
-            os.fsync(fh.fileno())
+        _append_jsonl_unlocked(path, record)
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -513,6 +518,16 @@ class RunStore:
             raise FileNotFoundError(f"Run '{self.correlation_id}' not found")
         return read_json(self.state_path)
 
+    def assert_version(self, expected_version: int | None) -> None:
+        """Raise VersionConflictError early before appending audit logs or DLQ entries."""
+        if expected_version is None or not self.state_path.exists():
+            return
+        with file_lock(self.state_lock_path):
+            current = read_json(self.state_path)
+            actual = int(current.get("version", 0))
+            if actual != expected_version:
+                raise VersionConflictError(expected_version, actual)
+
     def save_state(
         self, state: dict[str, Any], *, expected_version: int | None = None
     ) -> dict[str, Any]:
@@ -542,19 +557,20 @@ class RunStore:
         causation_id: str | None = None,
         event_id: str | None = None,
     ) -> dict[str, Any]:
-        events = read_jsonl(self.events_path)
-        record = {
-            "event_id": event_id or f"evt_{len(events) + 1:04d}",
-            "correlation_id": self.correlation_id,
-            "event_type": event_type,
-            "task_id": task_id,
-            "timestamp": utc_now_iso(),
-            "actor": actor,
-            "causation_id": causation_id,
-            "data": data or {},
-        }
-        assert_valid("event", record)
-        append_jsonl(self.events_path, record)
+        with file_lock(self.events_path.with_suffix(self.events_path.suffix + ".lock")):
+            events = read_jsonl(self.events_path)
+            record = {
+                "event_id": event_id or f"evt_{len(events) + 1:04d}",
+                "correlation_id": self.correlation_id,
+                "event_type": event_type,
+                "task_id": task_id,
+                "timestamp": utc_now_iso(),
+                "actor": actor,
+                "causation_id": causation_id,
+                "data": data or {},
+            }
+            assert_valid("event", record)
+            _append_jsonl_unlocked(self.events_path, record)
         return record
 
     def append_message(
@@ -568,24 +584,30 @@ class RunStore:
         expected_version: int,
         causation_id: str | None = None,
         ttl_ms: int = 30000,
+        dedupe_idempotency: bool = True,
     ) -> dict[str, Any]:
-        messages = read_jsonl(self.messages_path)
-        envelope = {
-            "protocol_version": "1.0",
-            "message_id": f"msg_{len(messages) + 1:04d}",
-            "correlation_id": self.correlation_id,
-            "causation_id": causation_id,
-            "sender": sender,
-            "recipient": recipient,
-            "type": msg_type,
-            "timestamp": utc_now_iso(),
-            "ttl_ms": ttl_ms,
-            "idempotency_key": idempotency_key,
-            "expected_version": expected_version,
-            "payload": payload,
-        }
-        assert_valid("envelope", envelope)
-        append_jsonl(self.messages_path, envelope)
+        with file_lock(self.messages_path.with_suffix(self.messages_path.suffix + ".lock")):
+            messages = read_jsonl(self.messages_path)
+            if dedupe_idempotency:
+                for existing in messages:
+                    if existing.get("idempotency_key") == idempotency_key:
+                        return existing
+            envelope = {
+                "protocol_version": "1.0",
+                "message_id": f"msg_{len(messages) + 1:04d}",
+                "correlation_id": self.correlation_id,
+                "causation_id": causation_id,
+                "sender": sender,
+                "recipient": recipient,
+                "type": msg_type,
+                "timestamp": utc_now_iso(),
+                "ttl_ms": ttl_ms,
+                "idempotency_key": idempotency_key,
+                "expected_version": expected_version,
+                "payload": payload,
+            }
+            assert_valid("envelope", envelope)
+            _append_jsonl_unlocked(self.messages_path, envelope)
         return envelope
 
     def causation_trace(self, message_id: str | None) -> list[dict[str, Any]]:
@@ -613,15 +635,18 @@ class RunStore:
         last_message_id: str | None,
         reason: str,
     ) -> dict[str, Any]:
-        entry = {
-            "dlq_id": f"dlq_{len(read_jsonl(self.dlq_path)) + 1:04d}",
-            "correlation_id": self.correlation_id,
-            "timestamp": utc_now_iso(),
-            "task_id": task_id,
-            "agent_id": agent_id,
-            "reason": reason,
-            "error_frame": error_frame,
-            "causation_trace": self.causation_trace(last_message_id),
-        }
-        append_jsonl(self.dlq_path, entry)
+        trace = self.causation_trace(last_message_id)
+        with file_lock(self.dlq_path.with_suffix(self.dlq_path.suffix + ".lock")):
+            existing = read_jsonl(self.dlq_path)
+            entry = {
+                "dlq_id": f"dlq_{len(existing) + 1:04d}",
+                "correlation_id": self.correlation_id,
+                "timestamp": utc_now_iso(),
+                "task_id": task_id,
+                "agent_id": agent_id,
+                "reason": reason,
+                "error_frame": error_frame,
+                "causation_trace": trace,
+            }
+            _append_jsonl_unlocked(self.dlq_path, entry)
         return entry

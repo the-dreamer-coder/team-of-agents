@@ -75,29 +75,36 @@ Want to try TOA in under a minute? Check out the 3 ready-made starter templates 
 - [`examples/document-review/`](./examples/document-review/) — release note review with automatic fake-key secret detection + HTML report
 
 ```bash
-# 1. Run the automated test suite
+# 1. Try a FULL verified TOA run in 1 second (no API key needed!)
+python3 scripts/toa.py run \
+  --goal "Summarize Q4 launch memo" \
+  --input-files examples/research-and-cite/source_q4.txt \
+  --report demo_report.html
+
+# Or run it live on Gemini / OpenAI / Anthropic (zero installs — reads your env var!)
+# GEMINI_API_KEY=... python3 scripts/toa.py run --provider gemini --goal "..." --input-files notes.md
+
+# 2. Run the automated test suite
 python3 -m unittest discover -s tests -v
 
-# 2. Start a new run (compact JSON output by default)
+# 3. Start a step-by-step run (compact JSON output by default)
 python3 scripts/toa.py init \
   --goal "Summarize quarterly metrics with citations" \
   --constraints "cite sources" "under 300 words" \
   --budget 20000
 
-# 3. Route (Tier 1 cache -> Tier 2 for small 1-4 task runs, Tier 3 for complex)
+# 4. Route (Tier 1 cache -> Tier 2 for small 1-4 task runs, Tier 3 for complex)
 python3 scripts/toa.py route --run-id <correlation_id> --tasks 3
 
-# 4. Generate a zero-dependency offline visual HTML dashboard
+# 5. Generate a zero-dependency offline visual HTML dashboard
 python3 scripts/toa.py report --run-id <correlation_id> --out report.html
 
-# 5. Inspect live OR metrics, per-lane WIP, budget ledger, verified buffer & DLQ
+# 6. Inspect live OR metrics, per-lane WIP, budget ledger, USD cost & DLQ
 python3 scripts/toa.py --verbose status --run-id <correlation_id>
 
-# 6. Validate any JSON payload against TOA schemas
-python3 scripts/toa.py validate --schema envelope --file path/to/msg.json
-
-# 7. Scan text or a blob:// artifact for leaked secrets
+# 7. Scan or automatically redact leaked secrets (API keys, Stripe, JWTs, DB URLs)
 python3 scripts/toa.py scan-secrets --file path/to/output.md
+python3 scripts/toa.py redact --file path/to/notes.txt --out clean_notes.txt
 ```
 
 ## CLI Commands
@@ -106,6 +113,7 @@ Global flags: `--state-dir <path>` (default `.toa`), `--quiet` (ultra-minimal si
 
 | Command | Purpose |
 | --- | --- |
+| `run` | **One-command runner:** full closed-loop TOA run with `mock`, `gemini`, `openai`, or `anthropic` (exact provider tokens, USD cost, caching, secret scan, optional `--report`) |
 | `init` | Create a new run with goal, constraints, budget, deadline, and optional policy overrides |
 | `route` | Decider Tier 1 cache check (with file-change detection) and Tier 2 (`--tasks` 1–4 skips Planner) / Tier 3 routing |
 | `plan` | Validate and register a Planner DAG (reuses cached verified subtasks unless `--no-subtask-cache`) |
@@ -116,12 +124,13 @@ Global flags: `--state-dir <path>` (default `.toa`), `--quiet` (ultra-minimal si
 | `verify` | Validate Verifier verdict, run secret scan, buffer & cache clean `PASS` (unless `--no-subtask-cache`), trigger surgical `REVISE`, or `ESCALATE` |
 | `fail` | Record structured error frame, update circuit breaker, compute backoff, or route to DLQ |
 | `finalize` | Decider sign-off (only when all tasks are `PASS`) and write Tier 1 cache entry |
-| `report` | Generate a self-contained, offline HTML run summary dashboard (`--out <path>`) |
-| `status` | Show task counts, per-lane WIP (`independent`, `shared`, `qa_buffer`), OR metrics, budget (`spend_sources`), cache savings, breakers, and DLQ |
+| `report` | Generate a self-contained, offline HTML run summary dashboard with USD cost & cache savings (`--out <path>`) |
+| `status` | Show task counts, per-lane WIP (`independent`, `shared`, `qa_buffer`), OR metrics, budget (`spend_sources`), USD `cost`, cache savings, breakers, and DLQ |
 | `dlq` | Inspect Dead-Letter Queue entries and causation traces |
 | `heartbeat` | Record an `agent.heartbeat` lifecycle event |
 | `validate` | Validate JSON against `envelope`, `verifier`, `error_frame`, `event`, or `plan` schemas |
-| `scan-secrets` | Redacting secret scan for Verifier Gate (c) |
+| `scan-secrets` | Redacting secret scan for Verifier Gate (c) (API keys, Stripe, JWTs, DB URLs, Slack, SendGrid, Twilio, private keys) |
+| `redact` | Mask detected secrets safely in a file before handing it to another agent |
 | `cache-get` | Query the shared Tier 1 cache directly (honors file-change fingerprints) |
 
 ## Repository Structure
@@ -138,18 +147,20 @@ team-of-agents/
 │   ├── safe-code-change/
 │   └── document-review/
 ├── references/
-│   ├── defaults.json         # Overridable policy defaults
+│   ├── defaults.json         # Overridable policy defaults & USD model pricing
 │   ├── protocol.md           # Platform-agnostic protocol specification
 │   ├── roles.md              # Role boundaries & prompt contracts (all 5 roles)
 │   └── schemas/              # JSON Schema Draft 2020-12 definitions
 ├── scripts/
-│   ├── toa.py                # CLI entry point (compact token-diet default)
+│   ├── toa.py                # CLI entry point (compact default + --quiet / --verbose)
+│   ├── runner.py             # One-command runner (mock, Gemini, OpenAI, Anthropic)
 │   ├── runtime.py            # Closed-loop orchestration engine
+│   ├── pricing.py            # USD cost & cache-savings calculator
 │   ├── or_engine.py          # Little's Law, Kingman G/G/1, two-lane DBR & budget ledger
-│   ├── storage.py            # Atomic JSON/JSONL, locks, blob:// store, Tier 1 & subtask caches
+│   ├── storage.py            # Locked atomic JSON/JSONL, idempotency, blob:// & caches
 │   ├── report.py             # Offline self-contained HTML dashboard generator
 │   ├── fault_tolerance.py    # Backoff + jitter, circuit breaker & error triage
-│   ├── hygiene.py            # Sensitive-data secret scanner (redacting)
+│   ├── hygiene.py            # Secret scanner & auto-redactor
 │   └── schemas.py            # Zero-dependency JSON Schema validator
 └── tests/
     └── test_toa.py           # Unit & end-to-end closed-loop tests

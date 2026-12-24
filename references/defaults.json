@@ -22,5 +22,15 @@
   "default_cs": 1.0,
   "default_mean_service_time_ms": 5000,
   "tier2_max_subtasks": 4,
-  "tier2_max_estimated_tokens": 6000
+  "tier2_max_estimated_tokens": 6000,
+  "default_model": "mock",
+  "model_pricing_usd_per_1m": {
+    "mock": { "input": 0.0, "output": 0.0 },
+    "gemini-2.5-flash": { "input": 0.30, "output": 2.50 },
+    "gemini-2.5-pro": { "input": 1.25, "output": 10.00 },
+    "gpt-4o-mini": { "input": 0.15, "output": 0.60 },
+    "gpt-4o": { "input": 2.50, "output": 10.00 },
+    "claude-3-5-haiku-latest": { "input": 0.80, "output": 4.00 },
+    "claude-3-5-sonnet-latest": { "input": 3.00, "output": 15.00 }
+  }
 }

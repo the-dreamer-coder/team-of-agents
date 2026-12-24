@@ -1450,5 +1450,248 @@ class TestQuickWinsAndTemplates(unittest.TestCase):
             self.assertEqual(dr_qui["patch_directives"], ["Remove leaked API key on line 1"])
 
 
+class TestProductionHardeningAndRunner(unittest.TestCase):
+    def test_concurrent_event_ids_and_idempotency_dedup(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_run(root, goal="concurrency", budget=10000, correlation_id="run_conc")
+            store = RunStore(root, "run_conc")
+
+            def emit_one(i: int) -> str:
+                return store.append_event("agent.heartbeat", f"w_{i}", {"i": i})["event_id"]
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                ids = list(pool.map(emit_one, range(16)))
+            self.assertEqual(len(set(ids)), 16, f"Duplicate event IDs found: {ids}")
+
+            m1 = store.append_message(
+                sender="decider",
+                recipient="coordinator",
+                msg_type="command",
+                payload={"x": 1},
+                idempotency_key="dup_key_1",
+                expected_version=0,
+            )
+            m2 = store.append_message(
+                sender="decider",
+                recipient="coordinator",
+                msg_type="command",
+                payload={"x": 999},
+                idempotency_key="dup_key_1",
+                expected_version=0,
+            )
+            self.assertEqual(m1["message_id"], m2["message_id"])
+            all_msgs = read_jsonl(store.messages_path)
+            self.assertEqual(sum(1 for m in all_msgs if m["idempotency_key"] == "dup_key_1"), 1)
+
+    def test_version_conflict_leaves_no_ghost_messages_or_dlq(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_run(root, goal="no ghosts", budget=10000, correlation_id="run_ghost")
+            route_run(root, "run_ghost", complexity="simple")
+            store = RunStore(root, "run_ghost")
+            register_plan(
+                root,
+                "run_ghost",
+                {
+                    "plan_id": "p_ghost",
+                    "goal": "no ghosts",
+                    "token_budget": 8000,
+                    "deadline_ms": 60000,
+                    "tasks": [
+                        {
+                            "task_id": "t1",
+                            "description": "run task",
+                            "depends_on": [],
+                            "constraints": [],
+                            "allowed_tools": [],
+                            "estimated_tokens": 500,
+                        }
+                    ],
+                },
+            )
+            dispatch_next(root, "run_ghost")
+            before_msgs = len(read_jsonl(store.messages_path))
+            before_dlq = len(read_jsonl(store.dlq_path))
+
+            with self.assertRaises(VersionConflictError):
+                record_failure(
+                    root,
+                    "run_ghost",
+                    task_id="t1",
+                    agent_id="worker_t1",
+                    error_frame={
+                        "code": "PERMISSION_DENIED",
+                        "severity": "high",
+                        "retryable": False,
+                        "retry_after_ms": 0,
+                        "remediation": "escalate",
+                    },
+                    expected_version=0,  # stale version!
+                )
+            self.assertEqual(len(read_jsonl(store.messages_path)), before_msgs)
+            self.assertEqual(len(read_jsonl(store.dlq_path)), before_dlq)
+
+    def test_expanded_secret_scanner_and_redact_cli(self) -> None:
+        from scripts.hygiene import redact_text
+
+        samples = [
+            "stripe=" + "sk_live_" + "A1b2C3d4E5f6G7h8I9j0",
+            "db=" + "postgres://admin:supersecretpass@db.example.com:5432/app",
+            "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF1234567890",
+            "sg=" + "SG." + "a1B2c3D4e5F6g7H8" + "." + "z9Y8x7W6v5U4t3S2r1Q0p9",
+            "tw=SK" + "a1b2c3d4" * 4,
+        ]
+        for s in samples:
+            self.assertFalse(scan_text(s)["clean"], f"Missed secret: {s[:16]}...")
+            cleaned, count = redact_text(s)
+            self.assertGreaterEqual(count, 1)
+            self.assertIn("[REDACTED:", cleaned)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_file = Path(tmp) / "notes.txt"
+            out_file = Path(tmp) / "clean.txt"
+            raw_file.write_text("Hello world\n" + samples[0] + "\n", encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "toa.py"), "redact", "--file", str(raw_file), "--out", str(out_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            res = json.loads(proc.stdout)
+            self.assertGreaterEqual(res["redacted_count"], 1)
+            cleaned_text = out_file.read_text(encoding="utf-8")
+            self.assertIn("Hello world", cleaned_text)
+            self.assertTrue(scan_text(cleaned_text)["clean"])
+
+    def test_usd_cost_tracking_and_cache_savings(self) -> None:
+        from scripts.pricing import estimate_cost_usd
+        from scripts.runtime import record_token_io
+
+        # gemini-2.5-flash: $0.30/1M in, $2.50/1M out
+        cost = estimate_cost_usd(1_000_000, 100_000, "gemini-2.5-flash", load_defaults()["model_pricing_usd_per_1m"])
+        self.assertAlmostEqual(cost, 0.55, places=6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_run(root, goal="cost tracking", budget=20000, correlation_id="run_cost")
+            summary = record_token_io(root, "run_cost", input_tokens=10_000, output_tokens=2_000, model="gemini-2.5-flash")
+            self.assertAlmostEqual(summary["cost_usd"], 0.008, places=6)
+            self.assertEqual(summary["cost_basis"], "exact_io")
+            status = get_status(root, "run_cost")
+            self.assertEqual(status["cost"]["model"], "gemini-2.5-flash")
+            self.assertAlmostEqual(status["cost"]["cost_usd"], 0.008, places=6)
+
+    def test_one_command_run_mock_cold_warm_invalidate_and_tier3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / ".toa"
+            src = root / "memo.txt"
+            src.write_text("Q4 revenue $2.1M. Launch Feb 3, 2027.\n", encoding="utf-8")
+            rep_html = root / "run_report.html"
+
+            # 1. Cold run (Tier 2)
+            p1 = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "toa.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "run",
+                    "--goal",
+                    "Summarize Q4 launch memo",
+                    "--input-files",
+                    str(src),
+                    "--report",
+                    str(rep_html),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            r1 = json.loads(p1.stdout)
+            self.assertEqual(r1["status"], "completed")
+            self.assertFalse(r1["cache_hit"])
+            self.assertEqual(r1["tier"], "TIER_2_SIMPLE")
+            self.assertGreater(r1["tokens"], 0)
+            self.assertIn("Model Cost (USD)", rep_html.read_text(encoding="utf-8"))
+
+            # 2. Exact repeat -> Tier 1 cache hit (0 AI calls, 0 tokens!)
+            p2 = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "toa.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "run",
+                    "--goal",
+                    "Summarize Q4 launch memo",
+                    "--input-files",
+                    str(src),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            r2 = json.loads(p2.stdout)
+            self.assertTrue(r2["cache_hit"])
+            self.assertEqual(r2["llm_calls"], 0)
+            self.assertEqual(r2["tokens"], 0)
+            self.assertIn("Q4 revenue", r2["output"])
+
+            # 3. Edit source file -> automatic cache invalidation!
+            src.write_text("Q4 revenue $2.4M. Launch Feb 10, 2027.\n", encoding="utf-8")
+            p3 = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "toa.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "run",
+                    "--goal",
+                    "Summarize Q4 launch memo",
+                    "--input-files",
+                    str(src),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p3.returncode, 0, p3.stderr)
+            r3 = json.loads(p3.stdout)
+            self.assertFalse(r3["cache_hit"])
+            self.assertIn("2.4M", r3["output"])
+
+            # 4. Tier 3 multi-step run (invokes Planner -> Workers -> Verifier -> Decider)
+            p4 = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "toa.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "run",
+                    "--goal",
+                    "Deep Q4 audit",
+                    "--tasks",
+                    "5",
+                    "--context",
+                    "Revenue closed at $2.4M across 15,200 users.",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p4.returncode, 0, p4.stderr)
+            r4 = json.loads(p4.stdout)
+            self.assertEqual(r4["tier"], "TIER_3_COMPLEX")
+            self.assertEqual(r4["status"], "completed")
+            self.assertGreaterEqual(r4["llm_calls"], 4)
+
+
 if __name__ == "__main__":
     unittest.main()
