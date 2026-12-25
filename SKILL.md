@@ -51,7 +51,7 @@ by default so orchestration bookkeeping stays tiny; pass `--quiet` to drop
 echoed descriptions/constraints (preserving errors, secret `findings`, and
 `patch_directives`), or `--verbose` when you need full pretty-printed telemetry.
 
-> **Fastest standalone run:** `python3 scripts/toa.py run --provider mock|gemini|openai|anthropic --goal "..." --input-files ... --report report.html` runs the entire closed-loop pipeline with exact provider token counts, USD cost tracking, caching, secret scanning, and optional HTML report in one command. *(Use `redact --file <path>` to mask secrets safely before passing text along.)*
+> **Fastest standalone run:** `python3 scripts/toa.py run --provider mock|gemini|openai|anthropic --goal "..." --input-files ... --report report.html` runs parallel scoped Workers with verified upstream handoffs, exact provider tokens, USD cost tracking, retries/DLQ, caching, and optional HTML report. *(Resume an interrupted run without re-paying verified work via `toa.py resume --run-id <id>`, or mask secrets via `redact --file <path>`.)*
 
 ### 1. Initialize Run (Decider)
 ```bash

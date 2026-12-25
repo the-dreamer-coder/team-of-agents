@@ -1692,6 +1692,192 @@ class TestProductionHardeningAndRunner(unittest.TestCase):
             self.assertEqual(r4["status"], "completed")
             self.assertGreaterEqual(r4["llm_calls"], 4)
 
+    def test_runner_passes_upstream_output_and_scopes_files(self) -> None:
+        from scripts.runner import execute_run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fa = root / "alpha.txt"
+            fb = root / "beta.txt"
+            fa.write_text("ONLY_ALPHA_TOKEN_111\n", encoding="utf-8")
+            fb.write_text("ONLY_BETA_TOKEN_222\n", encoding="utf-8")
+            seen_prompts: dict[str, str] = {}
+
+            def scoped_llm(prompt: str, system: str, json_mode: bool, max_tokens: int):
+                if "TOA Planner" in system:
+                    return (
+                        json.dumps({
+                            "subtasks": [
+                                {"id": "t1", "description": "Read alpha", "depends_on": [], "input_refs": [str(fa)]},
+                                {"id": "t2", "description": "Read beta", "depends_on": [], "input_refs": [str(fb)]},
+                                {"id": "t3", "description": "Summarize alpha result", "depends_on": ["t1"], "input_refs": [str(fa)]},
+                            ]
+                        }),
+                        50,
+                        40,
+                        "mock",
+                    )
+                if "TOA Verifier" in system:
+                    if "Task: t1\n" in prompt:
+                        seen_prompts["verify_t1"] = prompt
+                    elif "Task: t2\n" in prompt:
+                        seen_prompts["verify_t2"] = prompt
+                    return (json.dumps({"verdict": "PASS", "score": 1.0, "failed_checks": [], "patch_directives": []}), 30, 15, "mock")
+                if "TOA Decider" in system:
+                    return ("FINAL_COMBINED_OK", 40, 10, "mock")
+                if "SUBTASK: Read alpha" in prompt:
+                    seen_prompts["t1"] = prompt
+                    return ("UPSTREAM_ALPHA_PAYLOAD_999", 20, 10, "mock")
+                if "SUBTASK: Read beta" in prompt:
+                    seen_prompts["t2"] = prompt
+                    return ("BETA_RESULT_888", 20, 10, "mock")
+                if "SUBTASK: Summarize alpha result" in prompt:
+                    seen_prompts["t3"] = prompt
+                    return ("FINAL_FROM_T1", 25, 10, "mock")
+                raise AssertionError(f"Unexpected prompt: {prompt[:80]}")
+
+            res = execute_run(
+                root / ".toa",
+                goal="Scoped multi-file run",
+                input_files=[str(fa), str(fb)],
+                complexity="complex",
+                provider_fn=scoped_llm,
+                use_subtask_cache=False,
+            )
+            self.assertEqual(res["status"], "completed")
+            # Real scoped context isolation (no full-context dumping!)
+            self.assertIn("ONLY_ALPHA_TOKEN_111", seen_prompts["t1"])
+            self.assertNotIn("ONLY_BETA_TOKEN_222", seen_prompts["t1"])
+            self.assertIn("ONLY_BETA_TOKEN_222", seen_prompts["t2"])
+            self.assertNotIn("ONLY_ALPHA_TOKEN_111", seen_prompts["t2"])
+            self.assertNotIn("ONLY_BETA_TOKEN_222", seen_prompts["verify_t1"])
+            self.assertNotIn("ONLY_ALPHA_TOKEN_111", seen_prompts["verify_t2"])
+            # Real upstream handoff (step 3 MUST receive step 1's verified output!)
+            self.assertIn("UPSTREAM_ALPHA_PAYLOAD_999", seen_prompts["t3"])
+
+    def test_runner_executes_independent_tasks_in_parallel(self) -> None:
+        import threading
+        from scripts.runner import execute_run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            barrier = threading.Barrier(2, timeout=5.0)
+
+            def parallel_llm(prompt: str, system: str, json_mode: bool, max_tokens: int):
+                if "TOA Planner" in system:
+                    return (
+                        json.dumps({
+                            "subtasks": [
+                                {"id": "p1", "description": "Parallel job 1", "depends_on": []},
+                                {"id": "p2", "description": "Parallel job 2", "depends_on": []},
+                            ]
+                        }),
+                        20,
+                        20,
+                        "mock",
+                    )
+                if "TOA Verifier" in system:
+                    return (json.dumps({"verdict": "PASS", "score": 1.0, "failed_checks": [], "patch_directives": []}), 10, 5, "mock")
+                if "TOA Decider" in system:
+                    return ("PAR_DONE", 15, 5, "mock")
+                if "Parallel job 1" in prompt or "Parallel job 2" in prompt:
+                    # Both workers MUST be executing simultaneously to pass the barrier!
+                    barrier.wait()
+                    return ("ok", 10, 5, "mock")
+                raise AssertionError(prompt[:80])
+
+            res = execute_run(
+                root / ".toa",
+                goal="True parallel check",
+                complexity="complex",
+                provider_fn=parallel_llm,
+                use_subtask_cache=False,
+            )
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(res["output"], "PAR_DONE")
+
+    def test_runner_error_retry_dlq_and_resume_skips_verified(self) -> None:
+        from scripts.runner import execute_run, resume_run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / ".toa"
+
+            # A) Transient HTTP 429 retries cleanly and succeeds!
+            attempts = {"t1": 0}
+
+            def flaky_llm(prompt: str, system: str, json_mode: bool, max_tokens: int):
+                if "TOA Verifier" in system:
+                    return (json.dumps({"verdict": "PASS", "score": 1.0, "failed_checks": [], "patch_directives": []}), 10, 5, "mock")
+                attempts["t1"] += 1
+                if attempts["t1"] == 1:
+                    raise RuntimeError("Provider HTTP 429: rate limit")
+                return ("RECOVERED_OK", 10, 5, "mock")
+
+            r_ok = execute_run(state_dir, goal="retry test", provider_fn=flaky_llm, run_id="run_flaky")
+            self.assertEqual(r_ok["status"], "completed")
+            self.assertEqual(attempts["t1"], 2)
+
+            # B) Non-retryable HTTP 401 routes straight to DLQ cleanly (no finalize crash!)
+            def auth_fail_llm(prompt: str, system: str, json_mode: bool, max_tokens: int):
+                raise RuntimeError("Provider HTTP 401: invalid API key")
+
+            r_esc = execute_run(state_dir, goal="auth fail test", provider_fn=auth_fail_llm, run_id="run_auth")
+            self.assertEqual(r_esc["status"], "escalated")
+            self.assertEqual(r_esc["dlq_count"], 1)
+            self.assertEqual(r_esc["failed_tasks"], ["t1"])
+
+            # C) Resume skips already-verified t1 and completes interrupted t2!
+            init_run(state_dir, goal="resume test", budget=20000, correlation_id="run_res")
+            route_run(state_dir, "run_res", complexity="complex")
+            register_plan(
+                state_dir,
+                "run_res",
+                {
+                    "plan_id": "p_res",
+                    "goal": "resume test",
+                    "token_budget": 15000,
+                    "deadline_ms": 120000,
+                    "tasks": [
+                        {"task_id": "t1", "description": "Already done", "depends_on": [], "constraints": [], "allowed_tools": [], "estimated_tokens": 300},
+                        {"task_id": "t2", "description": "Interrupted task", "depends_on": ["t1"], "constraints": [], "allowed_tools": [], "estimated_tokens": 300},
+                    ],
+                },
+                use_subtask_cache=False,
+            )
+            store = RunStore(state_dir, "run_res")
+            dispatch_next(state_dir, "run_res", task_id="t1")
+            f1 = root / "t1.txt"
+            f1.write_text("VERIFIED_T1_DATA", encoding="utf-8")
+            submit_worker(state_dir, "run_res", task_id="t1", artifact_uri="blob://outputs/t1.txt", file_path=f1, tokens=50)
+            apply_verdict(
+                state_dir,
+                "run_res",
+                task_id="t1",
+                verdict_obj={"verdict": "PASS", "score": 1.0, "failed_checks": [], "patch_directives": []},
+                tokens=20,
+                cache_subtasks=False,
+            )
+            # Simulate crash while t2 was in_progress!
+            dispatch_next(state_dir, "run_res", task_id="t2")
+            called: list[str] = []
+
+            def resume_llm(prompt: str, system: str, json_mode: bool, max_tokens: int):
+                if "TOA Verifier" in system:
+                    return (json.dumps({"verdict": "PASS", "score": 1.0, "failed_checks": [], "patch_directives": []}), 10, 5, "mock")
+                if "TOA Decider" in system:
+                    return ("RESUMED_FINAL", 15, 5, "mock")
+                called.append(prompt)
+                return ("T2_OK", 15, 5, "mock")
+
+            r_res = resume_run(state_dir, "run_res", provider_fn=resume_llm)
+            self.assertEqual(r_res["status"], "completed")
+            self.assertEqual(r_res["skipped_verified"], ["t1"])
+            self.assertEqual(r_res["reset_tasks"], ["t2"])
+            # ONLY t2 ran — t1 was NOT re-run, AND t2 received t1's verified data!
+            self.assertEqual(len(called), 1)
+            self.assertIn("VERIFIED_T1_DATA", called[0])
+
 
 if __name__ == "__main__":
     unittest.main()

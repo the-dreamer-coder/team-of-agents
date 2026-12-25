@@ -216,7 +216,7 @@ def _compact_result(cmd: str, data: dict[str, Any]) -> dict[str, Any]:
             "report": data["report_path"],
             "bytes": data["size_bytes"],
         }
-    if cmd == "run":
+    if cmd in ("run", "resume"):
         out = {
             "run_id": data["correlation_id"],
             "tier": data["tier"],
@@ -227,6 +227,10 @@ def _compact_result(cmd: str, data: dict[str, Any]) -> dict[str, Any]:
             "cost_usd": data["cost"]["cost_usd"],
             "output": data["output"],
         }
+        if data.get("skipped_verified"):
+            out["skipped_verified"] = data["skipped_verified"]
+        if data.get("failed_tasks"):
+            out["failed_tasks"] = data["failed_tasks"]
         if data.get("report_path"):
             out["report"] = data["report_path"]
         return out
@@ -468,6 +472,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--report", default=None, help="Optional path to write offline HTML dashboard")
     p_run.add_argument("--no-subtask-cache", action="store_true")
 
+    p_res = sub.add_parser("resume", help="Resume an interrupted TOA run without re-running verified tasks")
+    p_res.add_argument("--run-id", required=True)
+    p_res.add_argument("--provider", choices=["mock", "gemini", "openai", "anthropic"], default=None)
+    p_res.add_argument("--model", default=None)
+    p_res.add_argument("--report", default=None, help="Optional path to write offline HTML dashboard")
+    p_res.add_argument("--no-subtask-cache", action="store_true")
+
     p_cget = sub.add_parser("cache-get", help="Check Tier 1 cache directly")
     p_cget.add_argument("--goal", required=True)
     p_cget.add_argument("--constraints", nargs="*", default=[])
@@ -672,6 +683,17 @@ def main(argv: list[str] | None = None) -> int:
                     run_id=args.run_id,
                     report_path=Path(args.report) if args.report else None,
                     use_subtask_cache=not args.no_subtask_cache,
+                )
+            )
+        elif cmd == "resume":
+            emit(
+                resume_run(
+                    state_root,
+                    args.run_id,
+                    provider=args.provider,
+                    model=args.model,
+                    report_path=Path(args.report) if args.report else None,
+                    use_subtask_cache=(False if args.no_subtask_cache else None),
                 )
             )
         elif cmd == "cache-get":

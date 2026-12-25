@@ -782,6 +782,7 @@ def dispatch_next(
     worker_brief = {
         "task_id": chosen["task_id"],
         "description": chosen["description"],
+        "depends_on": list(chosen.get("depends_on", [])),
         "constraints": chosen["constraints"],
         "allowed_tools": chosen["allowed_tools"],
         "input_refs": list(dict.fromkeys(chosen["input_refs"] + upstream_refs)),
@@ -1482,6 +1483,44 @@ def record_token_io(
         state["model"] = model
     store.save_state(state, expected_version=state["version"])
     return summarize_run_cost(state)
+
+
+def save_runner_meta(
+    state_root: Path,
+    correlation_id: str,
+    meta: dict[str, Any],
+) -> dict[str, Any]:
+    """Persist non-secret runner metadata (provider, model, input files) for resume."""
+    store = RunStore(state_root, correlation_id)
+    state = store.load_state()
+    state["runner"] = dict(meta)
+    store.save_state(state, expected_version=state["version"])
+    return state["runner"]
+
+
+def reset_interrupted_tasks(
+    state_root: Path,
+    correlation_id: str,
+) -> list[str]:
+    """Return any task stuck in in_progress back to ready so a crashed run can resume safely."""
+    store = RunStore(state_root, correlation_id)
+    state = store.load_state()
+    reset_ids: list[str] = []
+    for tid, task in state.get("tasks", {}).items():
+        if task.get("status") == "in_progress":
+            task["status"] = "ready"
+            reset_ids.append(tid)
+    if reset_ids:
+        store.save_state(state, expected_version=state["version"])
+        for tid in reset_ids:
+            store.append_event(
+                "task.progress",
+                "coordinator",
+                {"note": "reset_interrupted_task_for_resume"},
+                task_id=tid,
+                causation_id=state.get("last_message_id"),
+            )
+    return reset_ids
 
 
 def log_heartbeat(

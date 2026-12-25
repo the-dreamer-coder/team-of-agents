@@ -113,7 +113,8 @@ Global flags: `--state-dir <path>` (default `.toa`), `--quiet` (ultra-minimal si
 
 | Command | Purpose |
 | --- | --- |
-| `run` | **One-command runner:** full closed-loop TOA run with `mock`, `gemini`, `openai`, or `anthropic` (exact provider tokens, USD cost, caching, secret scan, optional `--report`) |
+| `run` | **One-command runner:** parallel closed-loop TOA run with scoped file context, upstream `blob://` handoffs, exact tokens, USD cost, retries/DLQ, and optional `--report` (`mock`, `gemini`, `openai`, `anthropic`) |
+| `resume` | Resume an interrupted or errored `run` without re-paying for already-verified tasks |
 | `init` | Create a new run with goal, constraints, budget, deadline, and optional policy overrides |
 | `route` | Decider Tier 1 cache check (with file-change detection) and Tier 2 (`--tasks` 1–4 skips Planner) / Tier 3 routing |
 | `plan` | Validate and register a Planner DAG (reuses cached verified subtasks unless `--no-subtask-cache`) |
