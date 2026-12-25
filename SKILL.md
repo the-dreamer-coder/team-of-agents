@@ -1,187 +1,149 @@
 ---
 name: team-of-agents
 description: >-
-  Orchestrate reliable, budget-bounded multi-agent workflows using the
-  Operations-Research Optimized Closed-Loop Team of Agents (TOA) framework.
-  Use when a task benefits from structured decomposition, strict WIP limits,
-  shared token budgets, surgical rework, and four-gate QA verification across
-  Decider, Planner, Coordinator, Worker, and Verifier roles.
+  Run reliable, token-efficient multi-agent workflows using the closed-loop
+  Team of Agents (TOA) framework. Works immediately in ANY AI chat with zero
+  setup, no Python required, and optional CLI/subagent bindings for persistent
+  budgets, caching, secret scanning, and HTML reports.
 ---
 
 # Team of Agents (TOA)
 
-A closed-loop, hub-and-spoke multi-agent framework with **five distinct roles**
-(**Decider**, **Planner**, **Coordinator**, **Workers**, **Verifier**),
-operations-research admission control (Little's Law, Kingman's G/G/1 formula,
-Drum-Buffer-Rope, shared budget ledger), canonical JSON envelopes, and a
-zero-dependency Python 3 stdlib CLI.
+A closed-loop, hub-and-spoke multi-agent framework built for **high reliability,
+lower token burn, and surgical error recovery**.
 
-## Progressive Disclosure References
+Instead of letting AI agents chatter freely in circles (re-reading huge shared
+transcripts), TOA routes every request through **five clear roles**:
+**Decider**, **Planner**, **Coordinator**, **Workers**, and **Verifier**.
 
-Read only what the current step needs:
-- Protocol, OR math, envelopes & fault tolerance: [`references/protocol.md`](./references/protocol.md)
-- Role boundaries & system prompt contracts: [`references/roles.md`](./references/roles.md)
-- Overridable default policy thresholds: [`references/defaults.json`](./references/defaults.json)
+---
+
+## Instant Chat-Only Mode (Zero Setup — Works Anywhere)
+
+Use this mode **by default** in Claude, ChatGPT, Cursor, Codex, Antigravity, or
+Agensi when no local CLI is needed. **No installs, no API keys, no scripts.**
+
+### 1. Decider — Smart Routing (Don't Over-Engineer!)
+Pick the lightest path that still keeps quality high:
+- **Repeat request (inputs unchanged):** Reuse the already-verified answer immediately (**0 extra work**).
+- **Simple 1-step task** (quick Q&A, single short edit): Just answer directly! Don't spawn a team.
+- **Small multi-step task (2–4 steps):** **Skip the Planner.** Move straight to scoped execution + 4-gate check.
+- **Complex or high-stakes task (5+ steps, shared files, financial/legal facts):** Run the full 5-role loop below.
+
+### 2. Planner — Low-Coupling Task Map *(Complex tasks only)*
+Break the goal into the smallest clean list of verifiable steps:
+- Give each step: **1 clear goal**, **its own constraints**, **only the file(s)/facts it needs**, and **any dependency** (`depends_on`).
+- Avoid splitting tiny work just to look parallel — coordination overhead should stay under **15%**.
+
+### 3. Coordinator + Scoped Workers — Execute Cleanly
+- Send each step **only** its assigned brief, constraints, and exact source excerpts (never dump the entire conversation history).
+- Pass finished upstream outputs forward directly — do not make downstream steps guess.
+- If a file/resource is shared, finish and verify one step on it before starting the next edit.
+
+### 4. Verifier — Four-Gate QA Check *(Before delivering!)*
+Run **one** disciplined quality check using **exact verbatim source excerpts** (never paraphrased summaries, which trigger false-alarm rework):
+
+1. **Requirement Coverage:** Binary pass/fail per constraint.
+2. **Grounding & Evidence:** Every number, date, name, and claim traces to provided sources.
+3. **Quality & Safety:** Clear, matches requested language/length, and **zero leaked secrets** (API keys, passwords, tokens, private URLs).
+4. **Token Efficiency:** Concise, no filler, no unrequested dumps.
+
+Emit a short verdict:
+- **`PASS`:** Deliver the verified output (brief confirmation only).
+- **`REVISE`:** List **exact targeted fixes only** (`patch_directives`), re-run **only** the failing step (max 2 retries), never restart already-passed steps.
+- **`ESCALATE`:** Stop cleanly and clearly explain the unresolved conflict, missing input, or safety blocker.
+
+---
+
+## Copy-Paste Templates & Deep References
+
+Load only what the current task needs:
+- Ready-to-use everyday prompts (no tech jargon): [`references/prompts.md`](./references/prompts.md)
+- Detailed role boundaries & system prompts: [`references/roles.md`](./references/roles.md)
+- Full OR queuing math, envelopes & fault tolerance: [`references/protocol.md`](./references/protocol.md)
+- Overridable defaults & model pricing: [`references/defaults.json`](./references/defaults.json)
 - JSON Schemas (Draft 2020-12): [`references/schemas/`](./references/schemas/)
-- Deterministic CLI engine: [`scripts/toa.py`](./scripts/toa.py)
-- Ready-made starter templates: [`examples/`](./examples/)
+- 3 ready-made workflow examples: [`examples/`](./examples/)
 
-## Quick Antigravity Subagent Bindings
+---
 
-Bind TOA roles to native Antigravity subagents using `define_subagent` /
-`invoke_subagent` (keep `workspace: "inherit"`), `send_message`, and
-`manage_subagents`:
+## When to Use TOA vs. Open-Board Swarms (e.g., `/swarm`)
 
-| TOA Role | Antigravity Binding | Tool Scope |
+| Need | Best Fit |
+| --- | --- |
+| Quick 1-step answer | **1 single AI** (don't use a team!) |
+| Multi-step work with lower token burn & scoped briefs | **TOA** |
+| Mandatory 4-gate QA & secret-leak blocking | **TOA** |
+| Repeat / partially unchanged workflows (0 AI work on repeats) | **TOA** |
+| Surgical rework on only the failing step | **TOA** |
+| Open brainstorming across up to 20 agents on one board | **Open swarm (`/swarm`)** |
+| Simultaneous code edits on isolated git branch clones | **Open swarm (`/swarm`)** |
+| Live mid-run model switching on quota exhaustion | **Open swarm (`/swarm`)** |
+
+---
+
+## Optional: Native Subagent Bindings (Antigravity)
+
+When your host supports subagents (`define_subagent` / `invoke_subagent`, keep `workspace: "inherit"`):
+
+| TOA Role | Binding | Scope |
 | --- | --- | --- |
-| **Decider** | Primary agent (or dedicated `toa-decider` subagent) | `run_command` (for `toa.py`), no domain editing |
-| **Planner** | `define_subagent(name="toa-planner", enable_write_tools=false)` | Read/research only; outputs `plan.schema.json` |
-| **Coordinator** | Primary agent running `scripts/toa.py` | Orchestrates state, WIP gate, buffer, retries & DLQ |
-| **Worker** | Scoped `define_subagent(name="toa-worker-<task>", enable_write_tools=<needed>)` | Minimal subtask inputs + allowed tools only |
-| **Verifier** | **1 reused** `define_subagent(name="toa-verifier", enable_write_tools=false)` | Read-only QA; reuse its `conversationId` via `send_message` across the whole run |
+| **Decider** | Primary agent | Routes & signs off; no domain editing |
+| **Planner** | `toa-planner` (`enable_write_tools=false`) | Tier 3 only; outputs `plan.schema.json` |
+| **Coordinator** | Primary agent | Dispatches briefs, enforces WIP & surgical rework |
+| **Worker** | `toa-worker-<task>` (write tools only if needed) | Single subtask + minimal allowed inputs |
+| **Verifier** | **1 reused** `toa-verifier` (`enable_write_tools=false`) | Reuse via `send_message`; batch ready wave outputs |
 
-For non-Antigravity hosts, ignore the table above and follow
-[`references/protocol.md`](./references/protocol.md) directly with any agent runner.
+---
 
-## Closed-Loop Execution Runbook
+## Optional: Local Python CLI Engine (`scripts/toa.py`)
 
-Always run commands relative to the skill directory (or pass the path to
-`scripts/toa.py`). All CLI commands emit **compact single-line token-diet JSON**
-by default so orchestration bookkeeping stays tiny; pass `--quiet` to drop
-echoed descriptions/constraints (preserving errors, secret `findings`, and
-`patch_directives`), or `--verbose` when you need full pretty-printed telemetry.
+Only needed when you want **persistent disk state, SHA-256 caching, automatic
+secret redaction, USD cost tracking, or offline HTML reports**. Pure Python 3.10+
+stdlib — zero `pip install`.
 
-> **Fastest standalone run:** `python3 scripts/toa.py run --provider mock|gemini|openai|anthropic --goal "..." --input-files ... --report report.html` runs parallel scoped Workers with verified upstream handoffs, exact provider tokens, USD cost tracking, retries/DLQ, caching, and optional HTML report. *(Resume an interrupted run without re-paying verified work via `toa.py resume --run-id <id>`, or mask secrets via `redact --file <path>`.)*
-
-### 1. Initialize Run (Decider)
+### One-Command Run (Fastest)
 ```bash
-python3 scripts/toa.py init \
-  --goal "Summarize quarterly metrics with citations" \
-  --constraints "cite sources" "under 300 words" \
-  --budget 20000 \
-  --deadline-ms 300000
-```
-Record the returned `run_id`.
+# Built-in offline mock (no API key needed)
+python3 scripts/toa.py run --provider mock \
+  --goal "Summarize Q4 launch memo" \
+  --input-files examples/research-and-cite/source_q4.txt \
+  --report report.html
 
-### 2. Tier 1 Cache Check & Admission Routing (Decider)
-```bash
-python3 scripts/toa.py route --run-id <correlation_id> --complexity auto --tasks <est_subtasks>
-```
-- If `tier == "TIER_1_CACHE"`: return `result` immediately (**0 LLM calls**).
-- If `tier == "TIER_2_SIMPLE"` (**auto-selected for small 1–4 task runs**): **skip `toa-planner`**, write the lean plan directly as Coordinator, and go straight to dispatch.
-- If `tier == "TIER_3_COMPLEX"` (5+ tasks, high budget, or complex dependencies): invoke `toa-planner` with only the goal, constraints, budget, and deadline to produce a DAG conforming to [`plan.schema.json`](./references/schemas/plan.schema.json).
+# Resume an interrupted run without re-paying for verified steps
+python3 scripts/toa.py resume --run-id <run_id>
 
-### 3. Register Plan (Coordinator)
-```bash
-python3 scripts/toa.py plan --run-id <correlation_id> --file path/to/plan.json
+# Auto-redact secrets from a file before passing it to any agent
+python3 scripts/toa.py redact --file notes.txt --out clean_notes.txt
 ```
-This validates the schema, checks for cycles, verifies budget headroom against
-the reserved QA tokens (`qa_reserve_ratio`), automatically reuses unchanged
-verified subtasks from `subtask_cache/` (pass `--no-subtask-cache` to bypass),
-and appends `task.created` events.
+Supports `--provider mock | gemini | openai | anthropic` (reads `GEMINI_API_KEY`,
+`OPENAI_API_KEY`, or `ANTHROPIC_API_KEY` from your environment).
 
-### 4. Pull-Based Dispatch Loop (Coordinator — Adaptive Two-Lane DBR)
-TOA uses **Two-Lane Adaptive WIP** so independent specialists are never needlessly bottlenecked:
-- **Independent lane** (`lane: "independent"` or auto-selected when a task has no `depends_on` and no `shared_resources`): scales wide up to `independent_wip_max` (default `12`) specialized workers in parallel.
-- **Shared / Drum lane** (`lane: "shared"` or tasks with `depends_on` / `shared_resources`): stays tightly capped at `shared_wip_max` (default `3`, `rho_max: 0.80`) with collision locks held **until Verifier emits `PASS`** (including through `awaiting_verification` and any `REVISE` rework) so two workers never collide or overwrite unverified changes.
-- **QA buffer backpressure**: pauses new dispatches only when `awaiting_verification` reaches `qa_buffer_max` (default `6`).
+### Step-by-Step Control Mode
+Global flags: `--state-dir <path>` (default `.toa`), `--quiet` (drops echoed
+descriptions/constraints; always keeps errors, secret `findings`, and
+`patch_directives`), `--verbose` (full pretty-printed telemetry).
 
 ```bash
-python3 scripts/toa.py dispatch --run-id <correlation_id>
+# 1. Start run & check Tier 1 cache / auto-tier route (1–4 tasks skip Planner)
+python3 scripts/toa.py init --goal "..." --constraints "cite sources" --budget 20000
+python3 scripts/toa.py route --run-id <id> --complexity auto --tasks 3
+
+# 2. Register plan (reuses unchanged verified subtasks unless --no-subtask-cache)
+python3 scripts/toa.py plan --run-id <id> --file path/to/plan.json
+
+# 3. Pull ready task (two-lane WIP: independent=12, shared=3, lock-until-PASS)
+python3 scripts/toa.py dispatch --run-id <id>
+
+# 4. Store artifact + complete worker + scan secrets in one shot
+python3 scripts/toa.py submit-worker --run-id <id> --task-id <t> --uri blob://outputs/<t>.md --file out.md
+
+# 5. Record Verifier verdict (PASS / REVISE / ESCALATE)
+python3 scripts/toa.py verify --run-id <id> --task-id <t> --file verdict.json
+
+# 6. Finalize (refuses unless ALL tasks PASS) & render offline HTML report
+python3 scripts/toa.py finalize --run-id <id>
+python3 scripts/toa.py report --run-id <id> --out report.html
 ```
-Invoke a scoped `toa-worker` subagent with **only** the returned `brief`.
 
-### 5. Submit Artifact, Complete Worker & Secret Scan (Single Shot)
-Use `submit-worker` to store the `blob://` artifact, record token usage, run
-the automated sensitive-data scan, and emit the compact `handoff` in **one**
-command:
-```bash
-python3 scripts/toa.py submit-worker \
-  --run-id <correlation_id> \
-  --task-id <task_id> \
-  --uri "blob://outputs/<task_id>_v1.md" \
-  --file path/to/worker_output.md
-```
-*(Omit `--tokens` to auto-estimate from text length `ceil(chars/4)`, or pass
-`--tokens <actual>` to record an exact count. Individual `artifact-put`,
-`complete-worker`, and `scan-secrets` commands remain available.)*
-
-### 6. Run Verifier (Four-Gate QA — Reuse 1 Instance!)
-- Spawn **`toa-verifier` once per run** via `invoke_subagent` and save its
-  `conversationId`.
-- For later waves, revisions, or follow-up tasks, **reuse that same verifier**
-  with `send_message` (and batch ready artifacts from the same wave together)
-  instead of spinning up new subagents.
-- Send only the compact `handoff` + `clean` / `findings` summary from
-  `submit-worker` (if including source context inline, use **exact verbatim
-  excerpts** or `evidence_refs`—never paraphrased summaries, which can trigger
-  false-alarm `REVISE` loops), then submit its JSON verdict (`verifier.schema.json`):
-```bash
-python3 scripts/toa.py verify \
-  --run-id <correlation_id> \
-  --task-id <task_id> \
-  --file path/to/verdict.json
-```
-*(Omit `--tokens` to auto-estimate, or pass `--tokens <actual>`; clean `PASS`
-outputs are cached for partial subtask reuse unless `--no-subtask-cache` is set.)*
-- **`PASS`**: stored in verified output buffer and releases any `shared_resources` lock. Continue pulling downstream tasks.
-- **`REVISE`**: re-dispatch **only** that failing task with its `patch_directives` (up to `max_revisions`); its `shared_resources` lock stays held with rework priority. Never restart already-passed tasks.
-- **`ESCALATE`**: halt affected task, release its lock, and route to Decider for replanning, user clarification, or clean failure report.
-
-### 7. Handle Errors, Retries, Circuit Breakers & DLQ
-If a Worker or tool fails, submit a structured error frame (`error_frame.schema.json`):
-```bash
-python3 scripts/toa.py fail \
-  --run-id <correlation_id> \
-  --task-id <task_id> \
-  --agent <agent_id> \
-  --file path/to/error_frame.json
-```
-The CLI applies exponential backoff + jitter, updates the agent's circuit
-breaker, and sends unrecoverable or max-retry-exhausted messages to `dlq.jsonl`
-with the full causation trace.
-
-### 8. Finalize Delivery (Decider)
-```bash
-python3 scripts/toa.py finalize --run-id <correlation_id>
-```
-Refuses sign-off unless **all** tasks are `PASS` in the verified buffer. When
-accepted, writes the delivery summary and stores the result in Tier 1 cache
-(with SHA-256 content fingerprints of referenced local files so changes
-automatically invalidate stale hits).
-
-## When to Use TOA vs. `/swarm`
-
-| Need | Best Fit | Why |
-| --- | --- | --- |
-| Strict token budget & protected QA reserve | **TOA** | Enforces one hard cap + 15% QA reserve across all roles |
-| Guaranteed 4-gate QA & secret-leak blocking | **TOA** | Verifier + redacting scanner run before delivery |
-| Repeat requests at zero AI cost | **TOA** | Tier 1 exact cache (with file-change invalidation) + partial subtask reuse |
-| Surgical rework on failures & error recovery | **TOA** | Re-runs only failing subtask; circuit breaker + DLQ traces |
-| Parallel specialized subtasks (no shared edits) | **TOA** | Independent lane runs up to 12 specialists in parallel with compact handoffs |
-| Up to 20 agents openly collaborating on a board | **`/swarm`** | Shared public message board with `@mention` briefs & helper spawning |
-| Simultaneous code edits on isolated git branches | **`/swarm`** | Built-in `share` / `branch` workspace clones |
-| Live mid-run model switching on quota exhaustion | **`/swarm`** | Preserves worker history while switching models on the fly |
-
-## Verification & Diagnostics
-
-- Generate an offline, self-contained HTML run summary dashboard:
-  ```bash
-  python3 scripts/toa.py report --run-id <correlation_id> --out report.html
-  ```
-- Inspect run health, OR metrics (`L = λW`, `ρ`, `ρ/(1-ρ)`, Kingman `E[Wq]`),
-  per-lane WIP (`independent`, `shared`, `qa_buffer`), budget ledger,
-  `spend_sources` (`exact` vs `estimated`), cache savings, overhead %,
-  QA reserve, circuit breakers, and DLQ (add global `--verbose` before the
-  subcommand for pretty-printed JSON on any command):
-  ```bash
-  python3 scripts/toa.py --verbose status --run-id <correlation_id>
-  ```
-- Validate any JSON artifact against a TOA schema:
-  ```bash
-  python3 scripts/toa.py validate --schema envelope --file msg.json
-  ```
-- Run the test suite:
-  ```bash
-  python3 -m unittest discover -s tests -v
-  ```
+*(Other helpers: `fail`, `status`, `dlq`, `heartbeat`, `validate`, `scan-secrets`, `cache-get`, `artifact-put`, `artifact-get`.)*

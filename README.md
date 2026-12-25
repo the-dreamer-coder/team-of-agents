@@ -1,8 +1,21 @@
-# Team of Agents (TOA)
+<p align="center">
+  <img src="./assets/toa-logo.svg" alt="Team of Agents (TOA) logo" width="112" height="112" />
+</p>
 
-A lightweight, zero-dependency, **Operations-Research Optimized Closed-Loop Multi-Agent Framework** — packaged as a reusable skill and CLI tool anyone can drop into their AI workflow.
+<h1 align="center">Team of Agents (TOA)</h1>
+
+<p align="center">
+  <strong>Use it immediately in ANY AI chat — zero setup, no Python required.</strong><br/>
+  Optional zero-dependency Python CLI included for persistent budgets, caching, secret scanning &amp; HTML reports.
+</p>
 
 Instead of letting AI agents chatter freely in circles (which burns tokens fast and compounds mistakes), **TOA** uses a disciplined **5-role hub-and-spoke loop**, automatic workload limits, a single shared token budget, surgical rework on only the failing step, and a four-gate quality check before anything reaches the user.
+
+## Instant Start (Zero Setup — Any AI Chat)
+
+1. Load [`SKILL.md`](./SKILL.md) in **Claude, ChatGPT, Cursor, Codex, Antigravity, or Agensi**.
+2. Paste any ready-made prompt from [`references/prompts.md`](./references/prompts.md) (fact-check briefs, secret/safety checks, multi-step plans, code reviews, or surgical edits).
+3. TOA automatically skips unnecessary overhead on tiny 1-step questions, scopes every step tightly, and runs a 4-gate check before replying.
 
 ---
 
@@ -142,12 +155,17 @@ team-of-agents/
 ├── README.md                 # Overview, diagram, quickstart & CLI reference
 ├── LICENSE                   # MIT License
 ├── .github/workflows/ci.yml  # Automated test & schema validation CI
+├── assets/                   # Vector SVG + dark/light logo images
+│   ├── toa-logo.svg
+│   ├── toa-logo-dark.jpg
+│   └── toa-logo-light.jpg
 ├── examples/                 # 3 ready-made starter templates & 1-minute demo
 │   ├── README.md
 │   ├── research-and-cite/
 │   ├── safe-code-change/
 │   └── document-review/
 ├── references/
+│   ├── prompts.md            # 5 copy-paste zero-setup everyday prompts
 │   ├── defaults.json         # Overridable policy defaults & USD model pricing
 │   ├── protocol.md           # Platform-agnostic protocol specification
 │   ├── roles.md              # Role boundaries & prompt contracts (all 5 roles)
