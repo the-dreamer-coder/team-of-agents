@@ -166,6 +166,8 @@ team-of-agents/
 │   └── document-review/
 ├── references/
 │   ├── prompts.md            # 5 copy-paste zero-setup everyday prompts
+│   ├── checklists.md         # Plain-English Verifier QA checklists
+│   ├── cli.md                # Optional Python CLI runbook (progressive disclosure)
 │   ├── defaults.json         # Overridable policy defaults & USD model pricing
 │   ├── protocol.md           # Platform-agnostic protocol specification
 │   ├── roles.md              # Role boundaries & prompt contracts (all 5 roles)
